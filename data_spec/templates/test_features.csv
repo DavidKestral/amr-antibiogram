@@ -1,0 +1,6 @@
+example_id,age,prior_resist_abx1,prior_resist_abx2,sample_type_blood,sample_type_urine,organism_A,organism_B
+101,44,0,0,0,1,1,0
+102,71,1,0,0,1,0,1
+103,38,0,1,0,1,1,0
+104,55,0,0,0,1,1,0
+105,49,1,1,0,1,0,1

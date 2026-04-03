@@ -1,0 +1,8 @@
+code,description,shortname,category
+ABS1,Acinetobacter baumannii,A. baumannii,GNR
+ACA,Acinetobacter calcoaceticus,A. calcoaceticus,GNR
+ACCA,Acinetobacter calcoaceticus-baumannii complex,Acb complex,GNR
+ACSP,Acinetobacter species,Acinetobacter sp.,GNR
+ESCO,Escherichia coli,E. coli,GNR
+STAU,Staphylococcus aureus,S. aureus,GPC
+STRDYS,Streptococcus dysgalactiae,S. dysgalactiae,BHS

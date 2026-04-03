@@ -1,0 +1,41 @@
+site_code,sample_type
+urine,Urine
+mid stream urine,Urine
+msu,Urine
+faeces,Stool
+stool,Stool
+rectal swab,Stool
+sputum,Respiratory
+bal,Respiratory
+bronchoalveolar lavage,Respiratory
+endotracheal aspirate,Respiratory
+respiratory,Respiratory
+blood,Blood
+intrav,Blood
+intravenous,Blood
+bld,Blood
+fluid,Fluid
+csf,Fluid
+pleural fluid,Fluid
+ascitic fluid,Fluid
+peritoneal fluid,Fluid
+synovial fluid,Fluid
+swab,Wound
+wound,Wound
+wound swab,Wound
+tissue,Wound
+pus,Wound
+abscess,Wound
+skin,Wound
+ear,Wound
+eye,Wound
+nasal,Wound
+nasopharyngeal,Wound
+throat,Wound
+cell,Blood
+gastri,Other
+gastric,Other
+bile,Other
+catheter,Other
+iud,Other
+??????,Other

@@ -1,0 +1,103 @@
+data:
+  raw_file: data/microsens_enriched.csv
+  antibiotic_lookup: data/antibiotic_lookup.csv
+  antibiotic_aliases: data/antibiotic_aliases.csv
+  organism_lookup: data/organism_lookup.csv
+  site_to_sample_type: data/site_to_sample_type.csv
+  aware_mapping: data/aware_mapping.csv
+  drug_class_mapping: data/drug_class_mapping.csv
+  models_dir: models/trained
+
+  # Non-clinical antibiotic codes to drop on load
+  exclude_antibiotic_codes:
+    - "0000000092"  # INPUT_TYPE=REVERSE
+    - "123123123"   # test
+
+model:
+  min_results_per_antibiotic: 100   # minimum released results to train a model
+  organism_min_frequency: 50        # organisms with fewer rows → 'OTHER'
+  organism_encoding_smoothing: 10   # Laplace smoothing factor for target encoding
+  random_state: 42
+
+  # Change #15: model backend — "xgboost" | "catboost" | "ensemble"
+  # catboost   → CatBoost with native categorical handling (no manual encoders)
+  # ensemble   → XGBoost + LightGBM stacked with logistic regression meta-learner
+  type: "xgboost"
+
+  # Change #18: sparse model threshold
+  # Models with n_train < this get walk-forward cross-validation diagnostics
+  sparse_threshold: 200
+
+  # Change #16: Optuna hyperparameter tuning (disabled by default)
+  optuna:
+    enabled: false
+    n_trials: 30          # number of Optuna trials per model
+    timeout_seconds: 120  # cap per-model tuning time
+
+  # Change #17: Ensemble stacking parameters
+  ensemble:
+    n_cv_folds: 3         # TimeSeriesSplit folds for OOF meta-features
+    lgbm_params:          # LightGBM base-learner params
+      n_estimators: 300
+      max_depth: 6
+      learning_rate: 0.05
+      num_leaves: 31
+      verbosity: -1
+
+  xgb_params:
+    n_estimators: 300
+    max_depth: 5
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+    eval_metric: logloss
+    early_stopping_rounds: 20
+    verbosity: 0
+
+  catboost_params:
+    iterations: 300
+    depth: 6
+    learning_rate: 0.05
+    l2_leaf_reg: 3
+    early_stopping_rounds: 30
+    verbose: 0
+
+features:
+  lookback_short_days: 90
+  lookback_long_days: 365
+  mdr_min_classes: 3               # resistant to ≥N distinct classes → MDR
+  decay_halflife_days: 30          # Change #12: exponential decay half-life (days)
+
+split:
+  cutoff_val:  "2025-01-01"        # train < this date (09/04/2022 until 31/12/2024)
+  cutoff_test: "2025-07-01"        # val < this date (01/01/2025 until 30/06/2025); test ≥ this date (01/07/2025 until 31/12/2025)
+
+hospital_id: HOSP                    # Identifier used in AURA/NAPS export filenames
+
+app_features:
+  aura_export: true                  # Feature A — AURA surveillance export button
+  aware_kpi_dashboard: true          # Feature B — AWaRe KPI panel
+  naps_export: true                  # Feature C — NAPS audit export
+  aged_care_mode: false              # Feature D — Aged Care Lite mode (not yet implemented)
+
+workflow:
+  pending_sample_window_days: 7      # SampSeq records within last N days shown as Pending
+  antibiogram_high_resistance_threshold: 20  # % resistant above which row is highlighted red
+
+recommendation:
+  default_threshold: 0.90
+  floor_threshold: 0.70
+  threshold_step: 0.05
+  top_n: 3
+  min_model_auc: 0.70                   # suppress models with val_auc below this — worse than random
+  min_organism_antibiotic_results: 10   # exclude antibiotic if organism has <N released results in training data
+  sparse_sample_warning_threshold: 150  # amber "Limited data" warning if n_train < this
+  max_ece_warning: 0.10                 # log warning if Expected Calibration Error exceeds this
+  per_antibiotic_overrides:
+    Meropenem: 0.95
+    Imipenem: 0.95
+    Ertapenem: 0.95
+    Colistin: 0.95
+    Linezolid: 0.95
+    Daptomycin: 0.95
+    Tigecycline: 0.95

@@ -1,0 +1,1 @@
+timestamp,lis_reference,patient_id,age,sex,sample_type,organism,ward,days_since_last_culture,prior_hosp_count,prior_abx_R_90d,prior_abx_R_1y,prior_class_R_1y,prior_MDR_flag,prior_discordant_flag,predicted_top1,predicted_top1_prob,predicted_top2,predicted_top2_prob,predicted_top3,predicted_top3_prob,actual_result_notes,match_indicator,tester_notes

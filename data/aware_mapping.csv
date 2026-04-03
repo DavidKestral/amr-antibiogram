@@ -1,0 +1,108 @@
+antibiotic,aware_category,aware_rank
+amoxicillin,Access,1
+amoxicillin/clavulanate,Access,1
+ampicillin,Access,1
+ampicillin/sulbactam,Access,1
+penicillin,Access,1
+flucloxacillin,Access,1
+cloxacillin,Access,1
+oxacillin,Access,1
+cephalexin,Access,1
+cefazolin,Watch,2
+cephalothin,Access,1
+chloramphenicol,Access,1
+trimethoprim,Access,1
+trimethoprim/sulfamethoxazole,Access,1
+cotrimoxazole,Access,1
+nitrofurantoin,Access,1
+gentamicin,Access,1
+tobramycin,Access,1
+kanamycin,Access,1
+streptomycin,Access,1
+netilmicin,Access,1
+doxycycline,Access,1
+tetracycline,Access,1
+metronidazole,Access,1
+fusidic acid,Watch,2
+rifampicin,Watch,2
+azithromycin,Watch,2
+clarithromycin,Watch,2
+erythromycin,Watch,2
+clindamycin,Watch,2
+lincomycin,Watch,2
+ceftriaxone,Watch,2
+cefotaxime,Watch,2
+ceftazidime,Watch,2
+cefuroxime,Watch,2
+cefuroxime acetyl,Watch,2
+cefepime,Watch,2
+cefoxitin,Watch,2
+cefotetan,Watch,2
+cefoperazone,Watch,2
+ceftizoxime,Watch,2
+cefaclor,Watch,2
+piperacillin,Watch,2
+piperacillin/tazobactam,Watch,2
+ticarcillin,Watch,2
+ticarcillin/clavulanate,Watch,2
+ciprofloxacin,Watch,2
+levofloxacin,Watch,2
+moxifloxacin,Watch,2
+norfloxacin,Watch,2
+ofloxacin,Watch,2
+gatifloxacin,Watch,2
+sparfloxacin,Watch,2
+lomefloxacin,Watch,2
+trovafloxacin,Watch,2
+vancomycin,Watch,2
+teicoplanin,Watch,2
+aztreonam,Watch,2
+sulfamethoxazole,Watch,2
+sulphafurazole,Watch,2
+mecillinam,Watch,2
+daptomycin,Reserve,3
+meropenem,Reserve,3
+imipenem,Reserve,3
+ertapenem,Reserve,3
+linezolid,Reserve,3
+tigecycline,Reserve,3
+colistin,Reserve,3
+fosfomycin,Reserve,3
+quinupristin/dalfopristin,Reserve,3
+telithromycin,Reserve,3
+pristinamycin,Reserve,3
+piperacillin/tazobactam,Watch,2
+amikacin,Watch,2
+minocycline,Watch,2
+spectinomycin,Watch,2
+methicillin,Not classified,99
+neomycin,Not classified,99
+mupirocin,Not classified,99
+natamycin,Not classified,99
+terbinafine,Not classified,99
+fluconazole,Not classified,99
+itraconazole,Not classified,99
+voriconazole,Not classified,99
+amphotericin b,Not classified,99
+caspofungin,Not classified,99
+micafungin,Not classified,99
+flucytosine,Not classified,99
+nystatin,Not classified,99
+ketoconazole,Not classified,99
+miconazole,Not classified,99
+clotrimazole,Not classified,99
+ethambutol,Not classified,99
+isoniazid,Not classified,99
+pyrazinamide,Not classified,99
+ethionamide,Not classified,99
+rifabutin,Not classified,99
+cycloserine,Not classified,99
+capreomycin,Not classified,99
+high level gentamicin,Not classified,99
+high level kanamycin,Not classified,99
+high level streptomycin,Not classified,99
+gentamicin high level,Not classified,99
+streptomycin high level,Not classified,99
+cefoxitin screen,Not classified,99
+nalidixic acid,Not classified,99
+mezlocillin,Watch,2

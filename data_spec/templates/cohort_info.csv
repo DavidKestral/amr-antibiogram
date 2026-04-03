@@ -1,0 +1,11 @@
+example_id,person_id,hosp
+1,P001,SiteA
+2,P001,SiteA
+3,P002,SiteA
+4,P003,SiteB
+5,P003,SiteB
+6,P004,SiteA
+7,P005,SiteB
+8,P006,SiteA
+9,P006,SiteA
+10,P007,SiteB

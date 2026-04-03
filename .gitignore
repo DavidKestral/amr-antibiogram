@@ -1,0 +1,24 @@
+# Python cache/bytecode
+__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Local environments
+.venv/
+venv/
+
+# Local backups
+backups/
+
+# Generated ML artifacts
+models/trained/
+models/features/*.parquet
+
+# Large local data files (not for GitHub)
+data/epe.Csv
+data/sampseq.Csv
+data/sampseq_decoded.csv
+
+# OS/editor noise
+.DS_Store
+Thumbs.db

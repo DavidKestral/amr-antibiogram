@@ -1,0 +1,135 @@
+site_code,sample_type
+urine,Urine
+mid stream urine,Urine
+msu,Urine
+faeces,Stool
+stool,Stool
+rectal swab,Stool
+sputum,Respiratory
+bal,Respiratory
+bronchoalveolar lavage,Respiratory
+endotracheal aspirate,Respiratory
+respiratory,Respiratory
+blood,Blood
+intrav,Blood
+intravenous,Blood
+bld,Blood
+fluid,Fluid
+csf,Fluid
+pleural fluid,Fluid
+ascitic fluid,Fluid
+peritoneal fluid,Fluid
+synovial fluid,Fluid
+swab,Wound
+wound,Wound
+wound swab,Wound
+tissue,Wound
+pus,Wound
+abscess,Wound
+skin,Wound
+ear,Wound
+eye,Wound
+nasal,Wound
+nasopharyngeal,Wound
+throat,Wound
+cell,Blood
+gastri,Other
+gastric,Other
+bile,Other
+catheter,Other
+iud,Other
+??????,Other
+cornea,Wound
+bronch,Respiratory
+trache,Respiratory
+cord t,Blood
+cells,Blood
+swab4,Wound
+swabwd,Wound
+cord b,Blood
+aspira,Respiratory
+washin,Respiratory
+isolat,Other
+other,Other
+clot,Blood
+swaбр,Wound
+fluide,Fluid
+bone,Wound
+absces,Wound
+vitreo,Wound
+draina,Fluid
+seroma,Fluid
+4,Other
+device,Other
+swabe,Wound
+suture,Wound
+tip,Other
+specim,Other
+swabd,Wound
+collec,Other
+contac,Wound
+fna,Wound
+swabw,Wound
+right,Other
+swabx,Wound
+drain,Fluid
+swab1,Wound
+materi,Other
+wire,Wound
+swab3,Wound
+endotr,Respiratory
+milk,Other
+swab7,Wound
+filter,Other
+miscel,Other
+foreig,Wound
+screw,Wound
+ac tap,Fluid
+rectal,Stool
+swab #,Wound
+# 1 vi,Other
+csf vp,Fluid
+shavin,Wound
+anteri,Wound
+swab.,Wound
+implan,Wound
+swabs,Wound
+fat,Wound
+swabl,Wound
+swab`,Wound
+port,Blood
+wires,Wound
+plates,Wound
+eye fl,Fluid
+haemat,Blood
+extend,Other
+swab b,Blood
+debris,Wound
+biopsy,Wound
+graft,Wound
+intrao,Wound
+explan,Wound
+ivct,Blood
+bpn ti,Wound
+cell i,Blood
+broth,Other
+lens,Wound
+swab-,Wound
+swabb,Wound
+mesh,Wound
+swab*,Wound
+fluid3,Fluid
+aspria,Respiratory
+ffp/el,Blood
+tap,Fluid
+white,Blood
+tube,Other
+vp shu,Fluid
+screws,Wound
+stone,Other
+bone c,Wound
+others,Other
+sclera,Wound
+swabot,Wound
+scrapi,Wound
+platel,Blood

@@ -1,0 +1,17 @@
+pandas>=2.0.0
+numpy>=1.24.0
+xgboost>=2.0.0
+shap>=0.44.0
+scikit-learn>=1.3.0
+pyyaml>=6.0
+pyarrow>=14.0.0
+streamlit>=1.32.0
+plotly>=5.18.0
+openpyxl>=3.1.0
+reportlab>=4.0.0
+# Change #15: CatBoost native categorical model backend
+catboost>=1.2.0
+# Change #17: LightGBM ensemble base learner
+lightgbm>=4.0.0
+# Change #16: Optuna hyperparameter tuning (optional)
+optuna>=3.5.0
