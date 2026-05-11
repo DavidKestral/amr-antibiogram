@@ -44,7 +44,6 @@ from utils.antibiogram_explorer import (
     TIME_PERIOD_OPTIONS,
     antibiogram_pdf_filename,
     build_antibiogram_pdf,
-    build_resistance_bar_chart,
     compute_antibiogram,
     get_antibiogram_antibiotics,
     get_antibiogram_organisms,
@@ -54,15 +53,13 @@ from utils.aware_kpi import (
     compute_aware_breakdown,
     compute_aware_kpis,
     compute_monthly_access_trend,
-    get_filter_options,
     COLOUR_MAP,
     TARGET_ACCESS_PCT,
     TARGET_RESERVE_PCT,
 )
 from utils.manual_prediction import render_manual_prediction
-from utils.quick_prediction import render_quick_prediction
 from utils.naps_export import build_naps_audit, generate_naps_export, get_audit_summary
-from utils.tester_notes import render_tester_notes
+# from utils.tester_notes import render_tester_notes  # disabled: Test Mode
 
 # ---------------------------------------------------------------------------
 # Page config and initial setup
@@ -156,6 +153,39 @@ def _apply_prefill(prefill: dict) -> None:
     # NOTE: the selectboxes use no widget key= so they always re-evaluate
     # index= from the data keys above — no widget-key purge needed.
 
+    # Bridge to the Manual Prediction form (man_*) so Episode Details
+    # auto-populate when a pending sample is selected.
+    st.session_state["man_sample_type"] = str(prefill.get("sample_type", "") or "")
+    st.session_state["man_organism"]    = str(prefill.get("organism",    "") or "")
+    st.session_state["man_ward"]        = str(prefill.get("ward",        "") or "")
+    st.session_state["man_hospital"]    = str(prefill.get("hospital",    "") or "")
+    # Partial pinfo so age/sex flow to the model via _render_episode_form
+    st.session_state["man_pinfo"] = {
+        "age":    prefill.get("age"),
+        "gender": str(prefill.get("sex", "") or ""),
+    }
+    st.session_state["man_auto_filled"] = True
+    # Clear stale prediction result from a previous sample selection
+    st.session_state["man_rec_data"]    = None
+    st.session_state["man_form_values"] = None
+    # Write directly to the selectbox widget keys.  Streamlit selectboxes with
+    # key= ignore index= when the key already exists in session state, so
+    # populating the data keys above is not enough — we must set the widget
+    # keys themselves.  Pending-sample values come from the same _df_long
+    # source as the option lists, so they are guaranteed to be valid options.
+    _samp_v = str(prefill.get("sample_type", "") or "")
+    _org_v  = str(prefill.get("organism",    "") or "")
+    _hosp_v = str(prefill.get("hospital",    "") or "")
+    _ward_v = str(prefill.get("ward",        "") or "")
+    if _samp_v: st.session_state["man_st_widget"]   = _samp_v
+    else:       st.session_state.pop("man_st_widget", None)
+    # Organism dropdown includes "" as the first option, so writing "" is safe
+    st.session_state["man_org_widget"] = _org_v
+    if _hosp_v: st.session_state["man_hosp_widget"] = _hosp_v
+    else:       st.session_state["man_hosp_widget"] = "All hospitals"
+    if _ward_v: st.session_state["man_ward_widget"] = _ward_v
+    else:       st.session_state["man_ward_widget"] = "All wards"
+
 
 def _reset_on_patient_change() -> None:
     """Clear all per-patient state (call on patient switch or search clear)."""
@@ -170,116 +200,973 @@ def _reset_on_patient_change() -> None:
     st.session_state["c4_age"] = None
     # Selectboxes have no widget key= so they reset automatically via index=.
 
+    # Also clear Manual Prediction form state on patient switch
+    for _k in ("man_sample_type", "man_organism", "man_ward", "man_hospital"):
+        st.session_state[_k] = ""
+    st.session_state["man_pinfo"]       = {}
+    st.session_state["man_auto_filled"] = False
+    st.session_state["man_rec_data"]    = None
+    st.session_state["man_form_values"] = None
+    # Reset widget keys so selectboxes show their default options on next render.
+    # Sample-Type/Organism: pop so Streamlit falls back to index=0.
+    # Hospital/Ward: write the sentinel value (the index-0 option).
+    st.session_state.pop("man_st_widget",  None)
+    st.session_state.pop("man_org_widget", None)
+    st.session_state["man_hosp_widget"] = "All hospitals"
+    st.session_state["man_ward_widget"] = "All wards"
+
+
+# ---------------------------------------------------------------------------
+# General Antibiotic Guidance (Tab 2) — helpers
+# ---------------------------------------------------------------------------
+_GEN_TOP_ORGANISMS  = 5
+_GEN_TOP_COLS       = 10
+_GEN_AGE_BANDS: "dict[str, tuple[int, int]]" = {
+    "0–17 (Paediatric)":   (0, 17),
+    "18–39 (Young adult)": (18, 39),
+    "40–64 (Adult)":       (40, 64),
+    "65–79 (Older adult)": (65, 79),
+    "80+ (Elderly)":       (80, 200),
+}
+_GEN_AWARE_PREFIX   = {
+    "Access":         "🟢",
+    "Watch":          "🟡",
+    "Reserve":        "🔴",
+    "Not classified": "⚪",
+}
+
+# Best-effort Gram-negative organism set — values match what appears in
+# `_df_long["organism"]` (mix of full Linnaean names + 4-letter LIS codes).
+# Used to filter intrinsically-resistant organism × antibiotic pairs from the grid.
+_GEN_GRAM_NEG_ORGANISMS: "set[str]" = {
+    "Escherichia coli",          "ESCO",
+    "Klebsiella pneumoniae",     "KLPN",
+    "Klebsiella oxytoca",        "KLOX",
+    "Klebsiella aerogenes",      "KLAE",
+    "Proteus mirabilis",         "PRMI",
+    "Proteus vulgaris",          "PRVU",
+    "Pseudomonas aeruginosa",    "PSAE",
+    "Acinetobacter baumannii",   "ABS1", "ACBA",
+    "Acinetobacter species",     "ACSP",
+    "Enterobacter cloacae",      "ENCL",
+    "Enterobacter aerogenes",    "ENAE",
+    "Citrobacter freundii",      "CIFR",
+    "Citrobacter koseri",        "CIKO",
+    "Serratia marcescens",       "SEMA",
+    "Morganella morganii",       "MOMO",
+    "Stenotrophomonas maltophilia", "STMA",
+    "Providencia rettgeri",      "PRRE",
+    "Providencia stuartii",      "PRST",
+}
+
+# ESCAPPM (chromosomal AmpC) organisms — used for the ESBL/AmpC alert in Branch 2.
+_GEN_ESCAPPM_ORGANISMS: "set[str]" = {
+    "Enterobacter cloacae",    "ENCL",
+    "Enterobacter aerogenes",  "ENAE",
+    "Serratia marcescens",     "SEMA",
+    "Citrobacter freundii",    "CIFR",
+    "Aeromonas hydrophila",    "AEHY",
+    "Proteus vulgaris",        "PRVU",
+    "Providencia rettgeri",    "PRRE",
+    "Providencia stuartii",    "PRST",
+    "Morganella morganii",     "MOMO",
+}
+
+# Antibiotic class membership for resistance-pattern alerts. Derived from
+# `data/drug_class_mapping.csv` so adding a new carbapenem / 3GC there
+# automatically widens detection. All names stored lowercase for matching.
+def _gen_load_class_set(class_name: str, fallback: "set[str]") -> "set[str]":
+    try:
+        _dc = pd.read_csv(Path(__file__).parent / "data" / "drug_class_mapping.csv")
+        _dc.columns = [c.strip().lower() for c in _dc.columns]
+        members = (
+            _dc.loc[_dc["drug_class"].astype(str).str.strip().str.lower() == class_name,
+                    "antibiotic"]
+            .astype(str).str.strip().str.lower()
+            .tolist()
+        )
+        return set(members) if members else set(fallback)
+    except Exception:
+        return set(fallback)
+
+_GEN_CARBAPENEMS_LC: "set[str]" = _gen_load_class_set(
+    "carbapenems", fallback={"meropenem", "imipenem", "ertapenem", "doripenem"},
+)
+_GEN_3GC_LC: "set[str]" = _gen_load_class_set(
+    "cephalosporins_3g", fallback={"ceftriaxone", "cefotaxime", "ceftazidime"},
+)
+
+# Resistance-pattern alert thresholds — both conditions must be met (AND logic)
+# to fire. EUCAST/NAPS-aligned: 5%/3 for carbapenems, 10%/5 for 3GC ESBL pattern.
+_GEN_CARBAPENEM_ALERT_PCT: float = 5.0
+_GEN_CARBAPENEM_ALERT_N:   int   = 3
+_GEN_ESBL_ALERT_PCT:       float = 10.0
+_GEN_ESBL_ALERT_N:         int   = 5
+
+# Intrinsic-resistance pairs — antibiotic → set of organisms with no native activity.
+# Best-effort; not exhaustive. Hides the cell so it doesn't waste a column slot.
+_INTRINSIC_RESISTANCE: "dict[str, set[str]]" = {
+    "Vancomycin":      _GEN_GRAM_NEG_ORGANISMS,
+    "Flucloxacillin":  _GEN_GRAM_NEG_ORGANISMS,
+}
+
+
+def _gen_dedupe_isolates(df: pd.DataFrame) -> pd.DataFrame:
+    """Reduce a `_df_long` slice to one row per unique isolate.
+
+    Prefers `samp_seq` (LIS sample ID) when available; falls back to the
+    composite `(patient_id, episode_date, organism)` key. Without dedup,
+    `_df_long` row counts are inflated ~10× by per-antibiotic rows.
+    """
+    if df.empty:
+        return df
+    if "samp_seq" in df.columns:
+        return df.drop_duplicates(subset=["samp_seq"])
+    composite = [c for c in ("patient_id", "episode_date", "organism") if c in df.columns]
+    return df.drop_duplicates(subset=composite) if composite else df
+
+
+def _gen_strip_aware_prefix(label: str) -> str:
+    """Drop the leading AWaRe emoji prefix from a grid column header."""
+    parts = label.split(" ", 1)
+    if len(parts) == 2 and parts[0] in _GEN_AWARE_PREFIX.values():
+        return parts[1]
+    return label
+
+
+def _gen_filter_df_long(
+    df: pd.DataFrame,
+    *,
+    sex_code: "str | None" = None,      # "M" or "F" (raw _df_long value)
+    age_lo: "int | None"   = None,
+    age_hi: "int | None"   = None,
+    sample_type: "str | None" = None,
+    hospital: "str | None" = None,
+    ward: "str | None"     = None,
+) -> pd.DataFrame:
+    """Filter _df_long to the slice matching the user's General-tab filters."""
+    out = df
+    if sex_code:
+        out = out[out["sex"].astype(str).str.upper() == sex_code.upper()]
+    if age_lo is not None and age_hi is not None:
+        out = out[out["age"].between(int(age_lo), int(age_hi), inclusive="both")]
+    if sample_type:
+        out = out[out["sample_type"] == sample_type]
+    if hospital:
+        out = out[out["hospital"] == hospital]
+    if ward:
+        out = out[out["ward"] == ward]
+    return out
+
+
+def _gen_top_organisms(
+    filtered_df: pd.DataFrame,
+    n: int = _GEN_TOP_ORGANISMS,
+) -> "tuple[list[tuple[str, int]], int]":
+    """Return ([(organism, isolate_count), ...], total_unique_isolates).
+
+    Dedupes to one row per isolate before counting (so `n` reflects culture
+    frequency, not antibiotic-result rows).
+    """
+    if filtered_df.empty:
+        return [], 0
+    deduped = _gen_dedupe_isolates(filtered_df)
+    total_isolates = len(deduped)
+    counts = deduped["organism"].dropna().value_counts().head(n)
+    return list(counts.items()), total_isolates
+
+
+def _gen_build_susceptibility_grid(
+    org_abx_rates: list,   # [(organism, isolate_count, isolate_pct, rates_df), ...]
+    top_k_cols: int = _GEN_TOP_COLS,
+) -> pd.DataFrame:
+    """Assemble the rows × cols %S grid from raw per-organism susceptibility rates.
+
+    Rows   = organisms (labelled with isolate count + frequency %).
+    Cols   = top K antibiotics by mean %S across rows; ordered left→right descending.
+    Cells  = susceptibility % as float (NaN when the organism has no row for that
+             antibiotic — i.e. fewer than the per-antibiotic sample-size minimum,
+             or the pair is intrinsically resistant per `_INTRINSIC_RESISTANCE`).
+    """
+    if not org_abx_rates:
+        return pd.DataFrame()
+
+    per_org: "dict[str, dict[str, float]]" = {}
+    abx_to_aware: "dict[str, str]"          = {}
+    for organism, _, _, rates_df in org_abx_rates:
+        susc_map: "dict[str, float]" = {}
+        if rates_df is not None and not rates_df.empty:
+            for _, row in rates_df.iterrows():
+                abx = row["antibiotic"]
+                # Skip intrinsically-resistant pairs so they don't waste a column slot.
+                if organism in _INTRINSIC_RESISTANCE.get(abx, set()):
+                    continue
+                susc_map[abx] = float(row["pct_susceptible"])
+                abx_to_aware.setdefault(
+                    abx, row.get("aware_category") or "Not classified"
+                )
+        per_org[organism] = susc_map
+
+    all_abx: set = set()
+    for m in per_org.values():
+        all_abx.update(m.keys())
+    if not all_abx:
+        return pd.DataFrame()
+
+    mean_susc = {
+        abx: sum(m[abx] for m in per_org.values() if abx in m)
+             / max(1, sum(1 for m in per_org.values() if abx in m))
+        for abx in all_abx
+    }
+    top_abx = [a for a, _ in sorted(mean_susc.items(), key=lambda kv: kv[1], reverse=True)[:top_k_cols]]
+
+    def _col_label(abx: str) -> str:
+        cat = abx_to_aware.get(abx, "Not classified")
+        prefix = _GEN_AWARE_PREFIX.get(cat, _GEN_AWARE_PREFIX["Not classified"])
+        return f"{prefix} {abx}"
+
+    labels = [
+        f"{org} (n={n_records:,} · {pct:.1f}%)"
+        for org, n_records, pct, _ in org_abx_rates
+    ]
+    data = {
+        _col_label(abx): [per_org[org].get(abx, float("nan")) for org, _, _, _ in org_abx_rates]
+        for abx in top_abx
+    }
+    return pd.DataFrame(data, index=labels)
+
+
+def _gen_resistance_alerts(org_abx_rates: list) -> "list[tuple[str, str]]":
+    """Detect clinically significant resistance patterns from raw rates.
+
+    Applies AND-logic gates (`%R >= threshold AND n_R >= count`) so small-cohort
+    or single-isolate noise doesn't trigger an alert. Per organism, picks the
+    worst (highest %R) carbapenem / 3GC row that meets the gate. Consolidates
+    organisms into at most one banner per alert type.
+
+    Returns [(level, msg), ...] where level is "error" or "warning".
+    """
+    carb_hits: "list[tuple[str, float, int, int]]" = []   # (organism, %R, n_R, n_tested)
+    esbl_hits: "list[tuple[str, float, int, int]]" = []
+
+    for organism, _, _, rates_df in org_abx_rates:
+        if rates_df is None or rates_df.empty:
+            continue
+        rates_df = rates_df.copy()
+        rates_df["_lc"] = rates_df["antibiotic"].astype(str).str.strip().str.lower()
+
+        # Carbapenem alert — Gram-negatives only.
+        if organism in _GEN_GRAM_NEG_ORGANISMS:
+            carbs = rates_df[rates_df["_lc"].isin(_GEN_CARBAPENEMS_LC)]
+            qualifying = carbs[
+                (carbs["pct_resistant"] >= _GEN_CARBAPENEM_ALERT_PCT) &
+                (carbs["n_resistant"]   >= _GEN_CARBAPENEM_ALERT_N)
+            ]
+            if not qualifying.empty:
+                worst = qualifying.sort_values("pct_resistant", ascending=False).iloc[0]
+                carb_hits.append((
+                    organism,
+                    float(worst["pct_resistant"]),
+                    int(worst["n_resistant"]),
+                    int(worst["n_tested"]),
+                ))
+
+        # ESBL alert — ESCAPPM only, on 3rd-gen cephalosporins.
+        if organism in _GEN_ESCAPPM_ORGANISMS:
+            cephs = rates_df[rates_df["_lc"].isin(_GEN_3GC_LC)]
+            qualifying = cephs[
+                (cephs["pct_resistant"] >= _GEN_ESBL_ALERT_PCT) &
+                (cephs["n_resistant"]   >= _GEN_ESBL_ALERT_N)
+            ]
+            if not qualifying.empty:
+                worst = qualifying.sort_values("pct_resistant", ascending=False).iloc[0]
+                esbl_hits.append((
+                    organism,
+                    float(worst["pct_resistant"]),
+                    int(worst["n_resistant"]),
+                    int(worst["n_tested"]),
+                ))
+
+    alerts: "list[tuple[str, str]]" = []
+    if carb_hits:
+        if len(carb_hits) == 1:
+            org, pct, n_r, n_t = carb_hits[0]
+            msg = (
+                f"🔴 Carbapenem resistance detected in: **{org}**\n\n"
+                f"{pct:.1f}% resistant — {n_r} resistant isolates out of {n_t} tested. "
+                f"Consider Reserve agents and notify Infection Control."
+            )
+        else:
+            lines = "\n".join(
+                f"- **{org}**: {pct:.1f}% resistant — {n_r} resistant isolates out of {n_t} tested"
+                for org, pct, n_r, n_t in carb_hits
+            )
+            msg = (
+                f"🔴 Carbapenem resistance detected in:\n\n{lines}\n\n"
+                f"Consider Reserve agents and notify Infection Control."
+            )
+        alerts.append(("error", msg))
+
+    if esbl_hits:
+        if len(esbl_hits) == 1:
+            org, pct, n_r, n_t = esbl_hits[0]
+            msg = (
+                f"⚠️ Possible ESBL pattern detected in: **{org}**\n\n"
+                f"{pct:.1f}% resistant to 3rd-gen cephalosporins — "
+                f"{n_r} resistant isolates out of {n_t} tested. "
+                f"Carbapenem susceptibility preserved. Review empiric therapy."
+            )
+        else:
+            lines = "\n".join(
+                f"- **{org}**: {pct:.1f}% resistant — {n_r} resistant isolates out of {n_t} tested"
+                for org, pct, n_r, n_t in esbl_hits
+            )
+            msg = (
+                f"⚠️ Possible ESBL pattern detected (3rd-gen cephalosporin resistance) in:\n\n{lines}\n\n"
+                f"Carbapenem susceptibility preserved. Review empiric therapy."
+            )
+        alerts.append(("warning", msg))
+
+    return alerts
+
+
+def _gen_render_organism_summaries(
+    grid: pd.DataFrame,
+    org_abx_rates: list,
+) -> None:
+    """Emit a `st.caption()` line per organism summarising the row of the grid.
+
+    Stewardship-aligned wording: "X of Y antibiotics likely effective (≥85% S)" with an
+    optional "Caution: ..." clause for antibiotics where %S < 50.
+    """
+    if grid.empty:
+        return
+    for i, (org, _, _, _) in enumerate(org_abx_rates):
+        if i >= len(grid):
+            break
+        row = grid.iloc[i].dropna()
+        total_with_model = len(row)
+        if total_with_model == 0:
+            st.caption(f"**{org}** — No susceptibility data available")
+            continue
+
+        effective = int((row >= 85).sum())
+        cautions  = [_gen_strip_aware_prefix(c) for c, v in row.items() if v < 50]
+
+        if effective == total_with_model:
+            base = (
+                f"**{org}** — All {total_with_model} antibiotics shown likely effective "
+                "(≥85% susceptibility)"
+            )
+        else:
+            base = (
+                f"**{org}** — {effective} of {total_with_model} antibiotics likely effective "
+                "(≥85% susceptibility)"
+            )
+
+        if cautions:
+            st.caption(f"{base} · Caution (<50% susceptible): {', '.join(cautions)}")
+        else:
+            st.caption(base)
+
+
+def _gen_style_susceptibility_grid(df: pd.DataFrame):
+    """Heat-map style the %S grid using a neutral greyscale intensity scale.
+
+    Cell colour encodes susceptibility only (dark = high %S, light = low %S).
+    AWaRe category is already encoded in the column header emoji (🟢/🟡/🔴/⚪),
+    so keeping cells greyscale avoids the visual contradiction of, e.g., a green
+    cell under a red (Reserve) column header.
+    """
+    def _cell_style(val):
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return "background-color: #f0f0f0; color: #aaa;"
+        if val >= 85:
+            return "background-color: #404040; color: #ffffff; font-weight: 600;"
+        if val >= 70:
+            return "background-color: #707070; color: #ffffff;"
+        if val >= 50:
+            return "background-color: #a0a0a0; color: #ffffff;"
+        return "background-color: #d8d8d8; color: #333333;"
+
+    def _fmt(val):
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return "—"
+        return f"{val:.0f}%"
+
+    return df.style.applymap(_cell_style).format(_fmt)
+
+
+def _gen_render_filtered_epi_table(rates_df: "pd.DataFrame | None") -> None:
+    """Render Antibiotic | AWaRe | N Tested | % Susceptible | % Resistant.
+
+    Consumes the same `rates_df` used to build the recommendation, so the
+    table and the rec list are derived from identical filtered data.
+    """
+    if rates_df is None or rates_df.empty:
+        st.caption("No local resistance data for this combination.")
+        return
+    display = (
+        rates_df.sort_values(["aware_rank", "pct_susceptible"], ascending=[True, False])
+        .assign(
+            aware_label=lambda d: d["aware_category"].map(
+                lambda c: f"{_GEN_AWARE_PREFIX.get(c, '⚪')} {c}"
+            )
+        )
+        [["antibiotic", "aware_label", "n_tested", "pct_susceptible", "pct_resistant"]]
+        .rename(columns={
+            "antibiotic":      "Antibiotic",
+            "aware_label":     "AWaRe",
+            "n_tested":        "N Tested",
+            "pct_susceptible": "% Susceptible",
+            "pct_resistant":   "% Resistant",
+        })
+        .reset_index(drop=True)
+    )
+    st.dataframe(display, width="stretch", hide_index=True)
+
+
+def _gen_compute_abx_rates(
+    slice_df: pd.DataFrame,
+    aware_df: pd.DataFrame,
+    *,
+    min_n: int = 30,
+) -> pd.DataFrame:
+    """Per-antibiotic raw susceptibility from a `_df_long` slice.
+
+    Counts only released results (`result_clean` in {S, R, I}); pct_susceptible
+    is `S / (S+R+I)`. Filters to antibiotics with `n_tested >= min_n` and joins
+    the AWaRe tier (defaulting to "Not classified" / rank 99).
+    """
+    cols = [
+        "antibiotic", "n_tested", "n_susceptible", "pct_susceptible",
+        "n_resistant", "pct_resistant", "aware_category", "aware_rank",
+    ]
+    if slice_df is None or slice_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    valid = slice_df[
+        slice_df["released"]
+        & slice_df["result_clean"].isin({"S", "R", "I"})
+    ]
+    if valid.empty:
+        return pd.DataFrame(columns=cols)
+
+    # Defensive dedup — pipeline already collapses alias collisions, but
+    # this guarantees n_tested = unique isolates tested for this antibiotic
+    # even if a downstream caller passes a slice that double-counts.
+    if "samp_seq" in valid.columns:
+        _known   = valid[valid["samp_seq"].notna()].drop_duplicates(
+            subset=["samp_seq", "antibiotic"], keep="first"
+        )
+        _unknown = valid[valid["samp_seq"].isna()]
+        valid = pd.concat([_known, _unknown], ignore_index=True)
+
+    rates = (
+        valid.groupby("antibiotic", dropna=True)
+        .agg(
+            n_tested      = ("result_clean", "size"),
+            n_susceptible = ("result_clean", lambda s: (s == "S").sum()),
+            n_resistant   = ("result_clean", lambda s: (s == "R").sum()),
+        )
+        .reset_index()
+    )
+    rates = rates[rates["n_tested"] >= min_n].copy()
+    if rates.empty:
+        return pd.DataFrame(columns=cols)
+
+    rates["pct_susceptible"] = (rates["n_susceptible"] / rates["n_tested"] * 100.0).round(1)
+    rates["pct_resistant"]   = (rates["n_resistant"]   / rates["n_tested"] * 100.0).round(1)
+
+    _aw = aware_df[["antibiotic", "aware_category", "aware_rank"]].copy()
+    _aw["_key"] = _aw["antibiotic"].astype(str).str.strip().str.lower()
+    _aw_map = _aw.drop_duplicates("_key").set_index("_key")[["aware_category", "aware_rank"]]
+    _key = rates["antibiotic"].astype(str).str.strip().str.lower()
+    rates["aware_category"] = _key.map(_aw_map["aware_category"]).fillna("Not classified")
+    rates["aware_rank"]     = _key.map(_aw_map["aware_rank"]).fillna(99).astype(int)
+
+    return rates[cols].reset_index(drop=True)
+
+
+def _gen_apply_aware_threshold(
+    rates_df: pd.DataFrame,
+    *,
+    default_pct: float = 90.0,
+    floor_pct: float   = 70.0,
+    step_pct: float    = 5.0,
+    top_n: int         = 3,
+) -> "tuple[pd.DataFrame, float, bool]":
+    """Descending-fallback threshold on pct_susceptible.
+
+    Returns (passing_df, final_threshold_pct, relaxed). Sorted by aware_rank
+    asc, then pct_susceptible desc.
+    """
+    if rates_df is None or rates_df.empty:
+        return (rates_df.iloc[0:0].copy() if rates_df is not None else pd.DataFrame(),
+                float(default_pct), False)
+
+    threshold = float(default_pct)
+    relaxed = False
+    while True:
+        passing = rates_df[rates_df["pct_susceptible"] >= threshold]
+        if len(passing) >= top_n or threshold <= floor_pct:
+            break
+        threshold = round(threshold - step_pct, 2)
+        relaxed = True
+
+    passing = passing.sort_values(
+        ["aware_rank", "pct_susceptible"], ascending=[True, False]
+    ).reset_index(drop=True)
+    return passing, float(threshold), relaxed
+
+
+def _gen_render_raw_recommendation(
+    ranked_df: pd.DataFrame,
+    final_threshold: float,
+    relaxed: bool,
+) -> None:
+    """Render AWaRe-grouped antibiotic list for raw-susceptibility General Guidance."""
+    if ranked_df is None or ranked_df.empty:
+        st.error(
+            f"⚠️ No antibiotics met the minimum susceptibility threshold "
+            f"({final_threshold:.0f}%). Consider specialist consultation."
+        )
+        return
+
+    if relaxed:
+        st.warning(
+            f"Susceptibility threshold relaxed to {final_threshold:.0f}% — "
+            "fewer high-susceptibility options were available."
+        )
+
+    _tier_order = ["Access", "Watch", "Reserve", "Not classified"]
+    rank_idx = 1
+    for _tier in _tier_order:
+        _tier_rows = ranked_df[ranked_df["aware_category"] == _tier]
+        if _tier_rows.empty:
+            continue
+        _emoji = _GEN_AWARE_PREFIX.get(_tier, "⚪")
+        st.markdown(f"**{_emoji} {_tier}**")
+        for _, _row in _tier_rows.iterrows():
+            st.markdown(
+                f"&nbsp;&nbsp;{rank_idx}. **{_row['antibiotic']}** — "
+                f"{_row['pct_susceptible']:.1f}% susceptible "
+                f"(n={int(_row['n_tested']):,})",
+                unsafe_allow_html=True,
+            )
+            rank_idx += 1
+
 
 # ---------------------------------------------------------------------------
 # Main App
 # ---------------------------------------------------------------------------
-st.title("AMR Clinical Decision Support")
-
-# ---------------------------------------------------------------------------
-# CHANGE 1 — Universal Live Search Bar
-# Searches patient_id, samp_seq (M#), episode_id, and episode_date on every
-# keystroke (Streamlit debounces ~300 ms naturally). Results appear inline
-# directly below the bar; clicking one populates all dashboard components.
-# ---------------------------------------------------------------------------
-_sb_col, _clr_col = st.columns([5, 1])
-with _sb_col:
-    st.text_input(
-        "universal_search",
-        placeholder="Search by Patient Name, Sample ID (M#) or Episode",
-        label_visibility="collapsed",
-        key="search_bar_query",
-    )
-with _clr_col:
-    st.write("")   # vertical alignment
-    if st.button("× Clear", help="Clear search and reset all components", use_container_width=True):
-        _reset_on_patient_change()
-        st.session_state["selected_patient_id"] = None
-        st.session_state["search_bar_next_value"] = ""
-        st.rerun()
-
-_sq = st.session_state.get("search_bar_query", "").strip()
-if _sq:
-    _live_results = provider.search_records(_sq)
-    if _live_results:
-        st.markdown(
-            "<p style='font-size:0.85em; color:#555; margin-bottom:4px;'>"
-            "<b>Search Results</b> — click a row to select</p>",
-            unsafe_allow_html=True,
-        )
-        for _r in _live_results:
-            _sid  = _r.get("sample_id", "")
-            _name = _r.get("patient_name", _r["patient_id"])
-            _ed   = _r.get("episode_date", "")
-            _st   = _r.get("sample_type", "")
-            _btn_label = " · ".join(filter(None, [
-                f"[{_sid}]" if _sid else None,
-                _name,
-                _ed,
-                _st,
-            ]))
-            _btn_key = f"sr_{_r['patient_id']}_{_r.get('samp_seq', _r.get('episode_id', ''))}"
-            if st.button(_btn_label, key=_btn_key):
-                if st.session_state.get("selected_patient_id") != _r["patient_id"]:
-                    _reset_on_patient_change()
-                st.session_state["selected_patient_id"] = _r["patient_id"]
-                if _r.get("episode_id"):
-                    st.session_state["selected_episode_id"] = _r["episode_id"]
-                if _r.get("samp_seq"):
-                    st.session_state["selected_samp_seq"] = _r["samp_seq"]
-                _apply_prefill({
-                    "sample_id":   _r.get("sample_id", ""),
-                    "patient_id":  _r["patient_id"],
-                    "age":         _r.get("age"),
-                    "sex":         _r.get("sex", ""),
-                    "ward":        _r.get("ward", ""),
-                    "hospital":    _r.get("hospital", ""),
-                    "sample_type": _r.get("sample_type", ""),
-                    "site":        _r.get("site", ""),
-                    "organism":    _r.get("organism", ""),
-                })
-                # Use the deferred-update key so we don't touch the widget
-                # key after it has already been rendered this run.
-                st.session_state["search_bar_next_value"] = (
-                    f"{_r['patient_id']} — {_sid or _r.get('episode_id', '')}"
-                )
-                st.rerun()
-    else:
-        st.caption("No matching records found.")
-
-# ---------------------------------------------------------------------------
-# CHANGE 2 — Patient Information card
-# Read-only 2×2 grid showing First Name | Surname / Age | Gender.
-# Shows a placeholder when no patient is selected yet.
-# ---------------------------------------------------------------------------
-st.header("Patient Information")
-_current_pid = st.session_state.get("selected_patient_id")
-if not _current_pid:
-    st.markdown(
-        "<p style='color: #888; font-style: italic;'>Select a patient to view details</p>",
-        unsafe_allow_html=True,
-    )
-else:
-    _pinfo = provider.get_patient_info(_current_pid)
-    _pi_c1, _pi_c2 = st.columns(2)
-    with _pi_c1:
-        st.metric("First Name", _pinfo.get("first_name") or "—")
-        st.metric("Age",        _pinfo.get("age") if _pinfo.get("age") is not None else "—")
-    with _pi_c2:
-        st.metric("Surname",    _pinfo.get("surname") or "—")
-        st.metric("Gender",     _pinfo.get("gender") or "—")
+st.title("AMR Surveillance & Stewardship Dashboard")
 
 patient_id = st.session_state.get("selected_patient_id")
 
 # ---------------------------------------------------------------------------
-# Two-column layout
+# Top-level tab navigation
 # ---------------------------------------------------------------------------
-col_left, col_right = st.columns([1, 1])
+tab_data, tab_general, tab_personal = st.tabs([
+    "Data Explorer",
+    "General Antibiotic Guidance",
+    "Personalised Antibiotic Guidance",
+])
 
-# ======================================================================
-# LEFT COLUMN
-# ======================================================================
-with col_left:
+with tab_general:
+    st.header("General Antibiotic Guidance")
+    st.caption(
+        "Quick, organism-optional guidance — no patient context required. "
+        "Leave fields blank to see local trends for the most frequent organisms."
+    )
+
+    _gen_df = provider._df_long
+    _gen_all_organisms   = sorted(_gen_df["organism"].dropna().unique().tolist())
+    _gen_all_sample_types = provider.get_available_sample_types()
+    _gen_all_hospitals   = (
+        sorted(_gen_df["hospital"].dropna().unique().tolist())
+        if "hospital" in _gen_df.columns else []
+    )
+    _gen_all_wards       = sorted(_gen_df["ward"].dropna().unique().tolist())
+
+    _NOT_SPECIFIED = "— Not specified —"
+
+    def _gen_opt(label_list):
+        return [_NOT_SPECIFIED] + list(label_list)
+
+    def _gen_val(widget_val):
+        """Translate selectbox value (with 'Not specified' sentinel) into a real string or None."""
+        return None if widget_val == _NOT_SPECIFIED else (widget_val or None)
+
+    # ---- Row 1: Organism | Sample Type | Hospital ----------------------
+    _gen_r1c1, _gen_r1c2, _gen_r1c3 = st.columns(3)
+    with _gen_r1c1:
+        gen_organism = st.selectbox(
+            "Organism",
+            options=_gen_opt(_gen_all_organisms),
+            index=0,
+            key="gen_organism",
+            help="Leave blank to see the most frequent organisms for the other filters.",
+        )
+    with _gen_r1c2:
+        gen_sample_type = st.selectbox(
+            "Sample Type",
+            options=_gen_opt(_gen_all_sample_types),
+            index=0,
+            key="gen_sample_type",
+        )
+    with _gen_r1c3:
+        gen_hospital = st.selectbox(
+            "Hospital",
+            options=_gen_opt(_gen_all_hospitals),
+            index=0,
+            key="gen_hospital",
+        )
+
+    # ---- Row 2: Age | Gender | Ward | Time Period ----------------------
+    _gen_r2c1, _gen_r2c2, _gen_r2c3, _gen_r2c4 = st.columns(4)
+    with _gen_r2c1:
+        gen_age_group = st.selectbox(
+            "Age Group",
+            options=[_NOT_SPECIFIED] + list(_GEN_AGE_BANDS.keys()),
+            index=0,
+            key="gen_age_group",
+            help="Filter isolates to patients within this age range.",
+        )
+    with _gen_r2c2:
+        gen_gender = st.selectbox(
+            "Gender",
+            options=[_NOT_SPECIFIED, "Male", "Female"],
+            index=0,
+            key="gen_gender",
+        )
+    with _gen_r2c3:
+        gen_ward = st.selectbox(
+            "Ward",
+            options=_gen_opt(_gen_all_wards),
+            index=0,
+            key="gen_ward",
+        )
+    with _gen_r2c4:
+        _gen_period_keys = list(TIME_PERIOD_OPTIONS.keys())
+        _gen_default_period_idx = (
+            _gen_period_keys.index("Last 12 months")
+            if "Last 12 months" in _gen_period_keys else 0
+        )
+        gen_time_period = st.selectbox(
+            "Time Period",
+            options=_gen_period_keys,
+            index=_gen_default_period_idx,
+            key="gen_time_period",
+            help="Restrict results to isolates collected within this period.",
+        )
+
+    # Normalise widget values --------------------------------------------
+    _gen_organism_v    = _gen_val(gen_organism)
+    _gen_sample_type_v = _gen_val(gen_sample_type)
+    _gen_hospital_v    = _gen_val(gen_hospital)
+    _gen_ward_v        = _gen_val(gen_ward)
+    _gen_gender_v      = _gen_val(gen_gender)
+    _gen_sex_code      = {"Male": "M", "Female": "F"}.get(_gen_gender_v or "", None)
+    _gen_sex_binary    = {"M": 1.0, "F": 0.0}.get(_gen_sex_code or "", None)
+    if gen_age_group != _NOT_SPECIFIED:
+        _gen_age_lo, _gen_age_hi = _GEN_AGE_BANDS[gen_age_group]
+    else:
+        _gen_age_lo = _gen_age_hi = None
+    _gen_lookback_days = TIME_PERIOD_OPTIONS[gen_time_period]
+
+    gen_run = st.button("Run General Guidance", key="gen_run_btn", type="primary")
+
+    if gen_run:
+        # ----------------------------------------------------------------
+        # Branch 1 — organism specified: per-organism detail (rec_block + epi)
+        # ----------------------------------------------------------------
+        if _gen_organism_v:
+            sts_to_run = (
+                [_gen_sample_type_v] if _gen_sample_type_v
+                else _gen_all_sample_types
+            )
+            any_rendered = False
+            for _st_run in sts_to_run:
+                # Filter slice for this sample_type + organism, applying user filters.
+                _slice = _gen_df[
+                    (_gen_df["sample_type"] == _st_run) &
+                    (_gen_df["organism"]    == _gen_organism_v)
+                ]
+                _slice = _gen_filter_df_long(
+                    _slice,
+                    sex_code    = _gen_sex_code,
+                    age_lo      = _gen_age_lo,
+                    age_hi      = _gen_age_hi,
+                    sample_type = None,
+                    hospital    = _gen_hospital_v,
+                    ward        = _gen_ward_v,
+                )
+                # Time-period cutoff anchored to slice's max episode_date.
+                if not _slice.empty:
+                    _max = _slice["episode_date"].max()
+                    if pd.notna(_max):
+                        _slice = _slice[
+                            _slice["episode_date"]
+                            >= _max - pd.Timedelta(days=_gen_lookback_days)
+                        ]
+
+                if _slice.empty:
+                    continue
+
+                _n_isolates = len(_gen_dedupe_isolates(_slice))
+
+                # Visual separator between sample-type blocks (skip before the first one).
+                if any_rendered:
+                    st.divider()
+                any_rendered = True
+
+                st.subheader(f"📋 {_st_run} — {_gen_organism_v}")
+
+                if _n_isolates < 10:
+                    st.error(
+                        f"❌ Fewer than 10 isolates ({_n_isolates}) match these "
+                        "filters. Results suppressed — broaden your filters."
+                    )
+                    continue
+
+                if _n_isolates < 30:
+                    st.warning(
+                        f"⚠️ Results based on only {_n_isolates} isolates. "
+                        "Interpret with caution."
+                    )
+
+                _rates = _gen_compute_abx_rates(_slice, provider._aware_df)
+                _ranked, _thr, _relaxed = _gen_apply_aware_threshold(_rates)
+
+                # ---- Guidance Summary --------------------------------------
+                st.markdown("#### Guidance Summary")
+                st.markdown("##### Recommended Antibiotics")
+                _gen_render_raw_recommendation(_ranked, _thr, _relaxed)
+
+                st.divider()
+
+                # ---- Local Resistance Rates --------------------------------
+                st.markdown("#### Local Resistance Rates")
+                _gen_render_filtered_epi_table(_rates)
+                st.caption(
+                    f"Based on local susceptibility data for **{_gen_organism_v}** "
+                    f"from **{_st_run}** samples. "
+                    "Guidance is derived from filtered laboratory data and should "
+                    "be interpreted alongside clinical context."
+                )
+
+            if not any_rendered:
+                st.info("No recommendations available for the selected combination.")
+
+        # ----------------------------------------------------------------
+        # Branch 2 — organism blank: top-5 × top-10 susceptibility grid
+        # ----------------------------------------------------------------
+        else:
+            if not _gen_sample_type_v:
+                st.info("Select a **Sample Type** (or an Organism) to generate guidance.")
+            else:
+                filtered = _gen_filter_df_long(
+                    _gen_df,
+                    sex_code    = _gen_sex_code,
+                    age_lo      = _gen_age_lo,
+                    age_hi      = _gen_age_hi,
+                    sample_type = _gen_sample_type_v,
+                    hospital    = _gen_hospital_v,
+                    ward        = _gen_ward_v,
+                )
+                # Apply time-period cutoff (anchored to the slice's max date so historic
+                # / replayed data behaves correctly — same pattern as Antibiogram Explorer).
+                if not filtered.empty:
+                    _max_date = filtered["episode_date"].max()
+                    if pd.notna(_max_date):
+                        _cutoff = _max_date - pd.Timedelta(days=_gen_lookback_days)
+                        filtered = filtered[filtered["episode_date"] >= _cutoff]
+                top_orgs, total_isolates = _gen_top_organisms(filtered, n=_GEN_TOP_ORGANISMS)
+
+                if not top_orgs:
+                    st.info(
+                        "No records match the selected filters. "
+                        "Try widening age/site/ward — or clearing some fields."
+                    )
+                elif total_isolates < 10:
+                    st.error(
+                        f"❌ Fewer than 10 isolates ({total_isolates}) match these "
+                        "filters. Results suppressed — broaden your filters."
+                    )
+                else:
+                    if total_isolates < 30:
+                        st.warning(
+                            f"⚠️ Results based on only {total_isolates} isolates. "
+                            "Interpret with caution."
+                        )
+                    # Summary strip
+                    _gs1, _gs2, _gs3 = st.columns(3)
+                    _gs1.metric("Matching isolates", f"{total_isolates:,}")
+                    _gs2.metric("Organisms shown",   len(top_orgs))
+                    _gs3.metric("Sample type",       _gen_sample_type_v)
+
+                    org_abx_rates = []
+                    for _org, _n in top_orgs:
+                        _org_slice = filtered[filtered["organism"] == _org]
+                        _rates = _gen_compute_abx_rates(_org_slice, provider._aware_df)
+                        _pct = (int(_n) / total_isolates * 100.0) if total_isolates else 0.0
+                        org_abx_rates.append((_org, int(_n), float(_pct), _rates))
+
+                    # Resistance flag alerts — render BEFORE the grid so they catch the eye.
+                    for _level, _msg in _gen_resistance_alerts(org_abx_rates):
+                        if _level == "error":
+                            st.error(_msg)
+                        else:
+                            st.warning(_msg)
+
+                    grid = _gen_build_susceptibility_grid(
+                        org_abx_rates,
+                        top_k_cols=_GEN_TOP_COLS,
+                    )
+                    if grid.empty:
+                        st.info(
+                            "No antibiotic has enough samples (n≥30) for the top "
+                            "organisms. Try a broader filter."
+                        )
+                    else:
+                        st.subheader("Susceptibility (% S)")
+                        st.dataframe(
+                            _gen_style_susceptibility_grid(grid),
+                            width="stretch",
+                        )
+
+                        # Per-organism summary lines
+                        _gen_render_organism_summaries(grid, org_abx_rates)
+
+                        # Footer caption: data source, date range, active filters, legend.
+                        _dates = filtered["episode_date"].dropna()
+                        if not _dates.empty:
+                            _date_min = pd.to_datetime(_dates.min()).strftime("%d/%m/%Y")
+                            _date_max = pd.to_datetime(_dates.max()).strftime("%d/%m/%Y")
+                            _date_range = f"from {_date_min} to {_date_max}"
+                        else:
+                            _date_range = "across the available dataset"
+
+                        _active_parts = []
+                        if _gen_sample_type_v: _active_parts.append(f"Sample type={_gen_sample_type_v}")
+                        if _gen_hospital_v:    _active_parts.append(f"Hospital={_gen_hospital_v}")
+                        if _gen_ward_v:        _active_parts.append(f"Ward={_gen_ward_v}")
+                        if _gen_gender_v:      _active_parts.append(f"Gender={_gen_gender_v}")
+                        if gen_age_group != _NOT_SPECIFIED:
+                            _active_parts.append(f"Age group={gen_age_group}")
+                        _active_parts.append(f"Time period={gen_time_period}")
+                        _active_str = ", ".join(_active_parts)
+
+                        st.caption(
+                            f"Based on {total_isolates:,} unique isolates {_date_range}, "
+                            f"filtered by: {_active_str}.  \n"
+                            f"Rows: top {len(org_abx_rates)} organisms by isolation frequency. "
+                            f"Columns: top {len(grid.columns)} antibiotics by mean %S.  \n"
+                            "Cell shading (greyscale): darker = higher susceptibility. "
+                            "'—' = insufficient samples or intrinsic resistance.  \n"
+                            "Column header AWaRe tier: 🟢 Access · 🟡 Watch · 🔴 Reserve · ⚪ Not classified."
+                        )
+
+with tab_personal:
+    # ---------------------------------------------------------------------------
+    # CHANGE 1 — Universal Live Search Bar
+    # Searches patient_id, samp_seq (M#), episode_id, and episode_date on every
+    # keystroke (Streamlit debounces ~300 ms naturally). Results appear inline
+    # directly below the bar; clicking one populates all dashboard components.
+    # ---------------------------------------------------------------------------
+    _sb_col, _clr_col = st.columns([5, 1])
+    with _sb_col:
+        st.text_input(
+            "universal_search",
+            placeholder="Search by Patient Name, Sample ID (M#) or Episode",
+            label_visibility="collapsed",
+            key="search_bar_query",
+        )
+    with _clr_col:
+        st.write("")   # vertical alignment
+        if st.button("× Clear", help="Clear search and reset all components", use_container_width=True):
+            _reset_on_patient_change()
+            st.session_state["selected_patient_id"] = None
+            st.session_state["search_bar_next_value"] = ""
+            st.rerun()
+
+    _sq = st.session_state.get("search_bar_query", "").strip()
+    if _sq:
+        _live_results = provider.search_records(_sq)
+        if _live_results:
+            st.markdown(
+                "<p style='font-size:0.85em; color:#555; margin-bottom:4px;'>"
+                "<b>Search Results</b> — click a row to select</p>",
+                unsafe_allow_html=True,
+            )
+            for _r in _live_results:
+                _sid  = _r.get("sample_id", "")
+                _name = _r.get("patient_name", _r["patient_id"])
+                _ed   = _r.get("episode_date", "")
+                _st   = _r.get("sample_type", "")
+                _btn_label = " · ".join(filter(None, [
+                    f"[{_sid}]" if _sid else None,
+                    _name,
+                    _ed,
+                    _st,
+                ]))
+                _btn_key = f"sr_{_r['patient_id']}_{_r.get('samp_seq', _r.get('episode_id', ''))}"
+                if st.button(_btn_label, key=_btn_key):
+                    if st.session_state.get("selected_patient_id") != _r["patient_id"]:
+                        _reset_on_patient_change()
+                    st.session_state["selected_patient_id"] = _r["patient_id"]
+                    if _r.get("episode_id"):
+                        st.session_state["selected_episode_id"] = _r["episode_id"]
+                    if _r.get("samp_seq"):
+                        st.session_state["selected_samp_seq"] = _r["samp_seq"]
+                    _apply_prefill({
+                        "sample_id":   _r.get("sample_id", ""),
+                        "patient_id":  _r["patient_id"],
+                        "age":         _r.get("age"),
+                        "sex":         _r.get("sex", ""),
+                        "ward":        _r.get("ward", ""),
+                        "hospital":    _r.get("hospital", ""),
+                        "sample_type": _r.get("sample_type", ""),
+                        "site":        _r.get("site", ""),
+                        "organism":    _r.get("organism", ""),
+                    })
+                    # Use the deferred-update key so we don't touch the widget
+                    # key after it has already been rendered this run.
+                    st.session_state["search_bar_next_value"] = (
+                        f"{_r['patient_id']} — {_sid or _r.get('episode_id', '')}"
+                    )
+                    st.rerun()
+        else:
+            # Only show "no results" if no patient is already selected.
+            # After selecting a patient, the search bar holds a formatted
+            # identity string (e.g. "P001 — M123456") that won't match any
+            # record — suppressing here prevents a confusing false negative.
+            if not st.session_state.get("selected_patient_id"):
+                st.caption("No matching records found.")
+
+    # ---------------------------------------------------------------------------
+    # CHANGE 2 — Patient Information card
+    # Read-only 2×2 grid showing First Name | Surname / Age | Gender.
+    # Shows a placeholder when no patient is selected yet.
+    # ---------------------------------------------------------------------------
+    st.header("Patient Information")
+    _current_pid = st.session_state.get("selected_patient_id")
+    if not _current_pid:
+        st.markdown(
+            "<p style='color: #888; font-style: italic;'>Select a patient to view details</p>",
+            unsafe_allow_html=True,
+        )
+    else:
+        _pinfo = provider.get_patient_info(_current_pid)
+        _pi_c1, _pi_c2 = st.columns(2)
+        with _pi_c1:
+            st.metric("First Name", _pinfo.get("first_name") or "—")
+            st.metric("Age",        _pinfo.get("age") if _pinfo.get("age") is not None else "—")
+        with _pi_c2:
+            st.metric("Surname",    _pinfo.get("surname") or "—")
+            st.metric("Gender",     _pinfo.get("gender") or "—")
+
 
     if not patient_id:
         st.info(
@@ -461,629 +1348,311 @@ with col_left:
             ).dt.strftime("%d/%m/%Y")
         # result_clean is an internal normalised value — redundant since capital
         # letters in 'result' already indicate released status (shown via 'released' col).
-        _tests_disp = _tests_disp.drop(columns=["result_clean"], errors="ignore")
-        st.dataframe(_style_results(_tests_disp), use_container_width=True)
+        _tests_disp = _tests_disp.drop(columns=["result_clean", "label"], errors="ignore")
+        st.dataframe(_style_results(_tests_disp), width="stretch")
     elif patient_id:
         st.info("No test results found for this patient.")
 
 
-# ======================================================================
-# RIGHT COLUMN — CHANGE 4: Enhanced Component 4
-# ======================================================================
-with col_right:
+    # ------------------------------------------------------------------
+    # ANTIBIOTIC GUIDANCE — Manual Input (Test Mode)
+    # Auto and Quick Prediction modes were removed; Auto will return when
+    # LiveDataProvider is wired up. Quick Prediction is covered by the
+    # General Antibiotic Guidance tab.
+    # ------------------------------------------------------------------
     st.header("Antibiotic Guidance")
+    # st.caption(                                            # disabled: Test Mode
+    #     "Enter patient demographics and episode features manually. "
+    #     "Designed for post-training validation: look up a real M# in the LIS, "
+    #     "enter the features here, and compare the prediction to the actual result."
+    # )
+    render_manual_prediction(provider)
+    # render_tester_notes(_man_rec_data, _man_form_values)  # disabled: Test Mode
 
-    # ---- Auto / Manual / Quick Prediction toggle ----
-    _guidance_mode = st.radio(
-        "Prediction Mode",
-        options=["Auto (from selected patient)", "Quick Prediction", "Manual Input (Test Mode)"],
-        horizontal=True,
-        key="guidance_mode",
-        label_visibility="collapsed",
-        help=(
-            "Auto: uses the patient selected in the left panel. "
-            "Quick Prediction: fast, organism-first guidance — no full patient context required. "
-            "Manual Input (Test Mode): enter all features manually for post-training validation."
-        ),
+
+# ==========================================================================
+# TAB 1 - Data Explorer: Antibiogram Explorer + AURA + Stewardship KPIs
+# ==========================================================================
+with tab_data:
+    st.header("Antibiogram Explorer")
+    st.markdown(
+        "Interactive local antibiogram — filter by organism, sample type, site, "
+        "ward and time period. Use the **Export as PDF** button to generate a "
+        "report that replaces the hospital's static annual antibiogram."
     )
 
-    # Variables consumed by Tab 5 (Epidemiology Summary) are set inside the
-    # Auto branch. Initialise them here so Manual mode never causes a NameError.
-    selected_sample_type = st.session_state.get("c4_sample_type", "")
-    selected_organism    = st.session_state.get("c4_organism", "")
+    _ae_cfg  = provider._cfg
+    _ae_df   = provider._df_long
+    _ae_aware = provider._aware_df
+    _ae_threshold = float(
+        _ae_cfg.get("workflow", {}).get("antibiogram_high_resistance_threshold", 20)
+    )
+    _ae_min_records = int(
+        _ae_cfg.get("model", {}).get("organism_min_frequency", 50)
+    )
 
     # ------------------------------------------------------------------
-    # AUTO MODE — existing behaviour, unchanged
+    # Filter row 1: Organism | Sample Type | Site | Ward
     # ------------------------------------------------------------------
-    if _guidance_mode == "Auto (from selected patient)":
+    _ae_organisms = get_antibiogram_organisms(_ae_df, min_records=_ae_min_records)
+    if not _ae_organisms:
+        st.info("No organism data available. Ensure data has been loaded.")
+    else:
 
-        # Pre-filled banner
-        if st.session_state.get("c4_auto_filled"):
-            st.info(
-                "Fields auto-populated from search or selected pending sample. "
-                "Review all values before predicting."
-            )
+        _ae_f1, _ae_f2, _ae_f3, _ae_f4 = st.columns(4)
 
-        # ---- Row 1: Sample ID | Patient ID | Age | Sex ----
-        _r1c1, _r1c2, _r1c3, _r1c4 = st.columns(4)
-        with _r1c1:
-            st.text_input(
-                "Sample ID",
-                value=st.session_state.get("c4_sample_id", ""),
-                placeholder="M999999",
-                disabled=True,
-                help="Auto-populated from a Sample ID search or Pending Sample click.",
-            )
-        with _r1c2:
-            st.text_input("Patient ID", value=str(patient_id or "—"), disabled=True)
-        with _r1c3:
-            _age_val = st.session_state.get("c4_age")
-            st.text_input(
-                "Age",
-                value=f"{int(_age_val)}" if _age_val is not None and pd.notna(_age_val) else "—",
-                disabled=True,
-            )
-        with _r1c4:
-            st.text_input(
-                "Sex",
-                value=st.session_state.get("c4_sex") or "—",
-                disabled=True,
-            )
-
-        # ---- Row 2: Ward | Sample Type | Collection Site | Organism ----
-        _ward_opts = sorted(provider._df_long["ward"].dropna().unique().tolist())
-        _site_opts = (
-            sorted(provider._df_long["site"].dropna().unique().tolist())
-            if "site" in provider._df_long.columns
-            else ["Urine", "Blood", "Faeces", "Fluid", "Swab", "CSF", "Other"]
-        )
-        _r2c1, _r2c2, _r2c3, _r2c4 = st.columns(4)
-
-        with _r2c1:
-            _ward_ss = st.session_state.get("c4_ward", "")
-            selected_ward = st.selectbox(
-                "Ward",
-                options=_ward_opts,
-                index=_ward_opts.index(_ward_ss) if _ward_ss in _ward_opts else 0,
-            )
-            st.session_state["c4_ward"] = selected_ward
-
-        with _r2c2:
-            _sample_types = provider.get_available_sample_types()
-            _st_ss = st.session_state.get("c4_sample_type", "")
-            _st_idx = (
-                _sample_types.index(_st_ss)
-                if _st_ss in _sample_types
-                else (_sample_types.index("Urine") if "Urine" in _sample_types else 0)
-            )
-            selected_sample_type = st.selectbox(
-                "Sample Type",
-                options=_sample_types,
-                index=_st_idx,
-            )
-            st.session_state["c4_sample_type"] = selected_sample_type
-
-        with _r2c3:
-            _site_ss = st.session_state.get("c4_site", "")
-            selected_site = st.selectbox(
-                "Collection Site",
-                options=_site_opts,
-                index=_site_opts.index(_site_ss) if _site_ss in _site_opts else 0,
-            )
-            st.session_state["c4_site"] = selected_site
-
-        with _r2c4:
-            _filtered_orgs = provider.get_available_organisms(selected_sample_type)
-            _org_opts = [""] + _filtered_orgs
-            _org_ss   = st.session_state.get("c4_organism", "")
-            _org_idx  = _org_opts.index(_org_ss) if _org_ss in _org_opts else 0
-            selected_organism = st.selectbox(
+        with _ae_f1:
+            ae_organism = st.selectbox(
                 "Organism",
-                options=_org_opts,
-                index=_org_idx,
-                format_func=lambda x: x if x else "Organism not yet identified — select manually",
-                help="Leave blank if MALDI result is not yet available.",
-            )
-            st.session_state["c4_organism"] = selected_organism
-
-        # ---- Row 3: Days Since Last Culture | Prior Hospitalisations ----
-        _r3c1, _r3c2, _r3c3 = st.columns([1, 1, 2])
-        with _r3c1:
-            _ref_date  = pd.Timestamp.now().normalize()
-            _days_val  = provider.get_days_since_last_culture(patient_id, _ref_date)
-            st.text_input(
-                "Days Since Last Culture",
-                value=str(_days_val) if _days_val is not None else "First episode",
-                disabled=True,
-                key="c4_days_culture",
-                help="Days between today and the patient's most-recent prior culture date.",
-            )
-        with _r3c2:
-            _prior_hosp = provider.get_prior_hospitalisation_count(patient_id)
-            st.text_input(
-                "Prior Hospitalisations",
-                value=str(_prior_hosp),
-                disabled=True,
-                key="c4_prior_hosp",
-                help="Number of distinct prior episode records for this patient.",
+                options=_ae_organisms,
+                index=0,
+                key="ae_organism",
+                help=f"Organisms with ≥ {_ae_min_records} released results.",
             )
 
-        # ---- Predict button — disabled until Sample Type + Organism are set ----
-        _can_predict = bool(selected_sample_type and selected_organism)
-        if not _can_predict:
-            st.warning("Select **Sample Type** and **Organism** to enable prediction.")
+        with _ae_f2:
+            _ae_sample_types = ["All"] + sorted(
+                _ae_df["sample_type"].dropna().unique().tolist()
+            )
+            ae_sample_type = st.selectbox(
+                "Sample Type",
+                options=_ae_sample_types,
+                index=0,
+                key="ae_sample_type",
+            )
 
-        if st.button("Get Recommendation", type="primary", disabled=not _can_predict):
-            with st.spinner("Running models and generating explanations…"):
-                # Use the pending sample's collection date as the episode_date
-                # reference so prior-resistance lookback is anchored correctly.
-                # Falls back to today (pd.Timestamp.now()) inside get_ml_prediction
-                # when c4_episode_date is None (no pending sample clicked).
-                rec_data = provider.get_ml_prediction(
-                    patient_id, selected_sample_type, selected_organism,
-                    episode_date=st.session_state.get("c4_episode_date"),
-                    hospital=st.session_state.get("c4_hospital") or None,
-                    ward=selected_ward or None,
+        with _ae_f3:
+            _ae_hospitals = ["All"] + (
+                sorted(_ae_df["hospital"].dropna().unique().tolist())
+                if "hospital" in _ae_df.columns
+                else []
+            )
+            ae_hospital = st.selectbox(
+                "Hospital",
+                options=_ae_hospitals,
+                index=0,
+                key="ae_hospital",
+                help="Leave as 'All' to include all hospitals.",
+            )
+
+        with _ae_f4:
+            _ae_wards = ["All Wards"] + sorted(
+                _ae_df["ward"].dropna().unique().tolist()
+            )
+            ae_ward = st.selectbox(
+                "Ward",
+                options=_ae_wards,
+                index=0,
+                key="ae_ward",
+            )
+
+        # ------------------------------------------------------------------
+        # Filter row 2: Time period | Antibiotic multiselect
+        # ------------------------------------------------------------------
+        _ae_f5, _ae_f6 = st.columns([1, 3])
+
+        with _ae_f5:
+            ae_period_label = st.selectbox(
+                "Time Period",
+                options=list(TIME_PERIOD_OPTIONS.keys()),
+                index=2,   # default: Last 12 months
+                key="ae_period",
+            )
+            ae_lookback_days = TIME_PERIOD_OPTIONS[ae_period_label]
+
+        with _ae_f6:
+            # Dynamic antibiotic list for this organism + sample type + ward + hospital
+            _ae_abx_opts = get_antibiogram_antibiotics(
+                _ae_df,
+                organism    = ae_organism,
+                sample_type = ae_sample_type if ae_sample_type != "All" else None,
+                site        = None,
+                ward        = ae_ward if ae_ward != "All Wards" else None,
+                hospital    = ae_hospital if ae_hospital != "All" else None,
+            )
+
+            # Select All / Clear All buttons
+            _ae_btn1, _ae_btn2, _ae_abx_col = st.columns([1, 1, 8])
+            with _ae_btn1:
+                if st.button("Select All", key="ae_abx_select_all"):
+                    st.session_state["ae_abx_selection"] = _ae_abx_opts
+            with _ae_btn2:
+                if st.button("Clear All", key="ae_abx_clear_all"):
+                    st.session_state["ae_abx_selection"] = []
+
+            # Initialise / reset selection when organism/sample type changes
+            _ae_state_key = f"ae_abx_{ae_organism}_{ae_sample_type}"
+            if st.session_state.get("_ae_last_key") != _ae_state_key:
+                st.session_state["ae_abx_selection"] = _ae_abx_opts
+                st.session_state["_ae_last_key"]     = _ae_state_key
+
+            with _ae_abx_col:
+                ae_abx_filter = st.multiselect(
+                    "Antibiotics (leave empty = all)",
+                    options  = _ae_abx_opts,
+                    default  = st.session_state.get("ae_abx_selection", _ae_abx_opts),
+                    key      = "ae_abx_widget",
+                    help     = "Populated dynamically from organism + sample type combination.",
                 )
+            st.session_state["ae_abx_selection"] = ae_abx_filter
 
-            if rec_data.get("warning"):
-                st.warning(rec_data["warning"])
-
-            if rec_data.get("recommendations"):
-                st.subheader("Top Recommendations")
-                if rec_data.get("threshold_relaxed"):
-                    st.warning(
-                        f"Confidence threshold relaxed to {rec_data['final_threshold']:.0%}"
-                    )
-
-                for _rec in rec_data["recommendations"]:
-                    _aware_color = {
-                        "Access":  "green",
-                        "Watch":   "orange",
-                        "Reserve": "red",
-                    }.get(_rec["aware_category"], "grey")
-                    st.markdown(
-                        f"**{_rec['rank']}. {_rec['antibiotic']}** "
-                        f"&nbsp;<span style='background-color:{_aware_color}; color:white; "
-                        f"padding:2px 8px; border-radius:10px;'>"
-                        f"{_rec['aware_category']}</span>",
-                        unsafe_allow_html=True,
-                    )
-                    st.progress(
-                        _rec["susceptible_probability"],
-                        text=f"{_rec['susceptible_probability']:.0%} Predicted Susceptibility",
-                    )
-
-                    # Model confidence tier label based on training sample size
-                    _n_train = _rec.get("n_train", 0)
-                    _sparse_cfg = provider._cfg.get("recommendation", {})
-                    _sparse_thresh = int(_sparse_cfg.get("sparse_sample_warning_threshold", 150))
-                    if 100 <= _n_train < 200:
-                        st.caption(
-                            f":orange[Limited data] — model trained on {_n_train} results"
-                        )
-                    elif 200 <= _n_train < _sparse_thresh:
-                        st.caption(
-                            f":grey[Moderate data] — model trained on {_n_train} results"
-                        )
-
-                    # Sparse encoding warning (organism not seen during training)
-                    if _rec.get("sparse_encoding_warning"):
-                        st.warning(
-                            "⚠️ Limited training data for this organism–antibiotic combination. "
-                            "Interpret with caution."
-                        )
-
-                    # Local antibiogram high-resistance warning.
-                    # Fires when the local resistance rate for this organism + antibiotic
-                    # exceeds antibiogram_high_resistance_threshold (default 20 %).
-                    if _rec.get("local_resistance_high_warning"):
-                        _local_rate = _rec.get("local_resistance_rate", 0)
-                        _hr_threshold = provider._cfg.get("workflow", {}).get(
-                            "antibiogram_high_resistance_threshold", 20
-                        )
-                        st.error(
-                            f"⚠️ High local resistance: **{_local_rate:.1f}%** of "
-                            f"*{selected_organism}* isolates are resistant to "
-                            f"**{_rec['antibiotic']}** in local data "
-                            f"(threshold: {_hr_threshold}%). "
-                            "Clinical review strongly recommended."
-                        )
-
-                    with st.expander("Show Reason Codes (SHAP)"):
-                        for _sv in _rec["shap_explanations"]:
-                            _dir = (
-                                "▲ Increases resistance risk"
-                                if _sv["direction"].startswith("increases")
-                                else "▼ Decreases resistance risk"
-                            )
-                            _col = "red" if _dir.startswith("▲") else "green"
-                            # Map feature to clinical explanation
-                            feature_map = {
-                                "Organism (resistance rate for this antibiotic)": "This organism is commonly susceptible to this antibiotic based on local laboratory results.",
-                                "Organism frequency in dataset": "This organism is commonly isolated locally, with well-characterised susceptibility patterns.",
-                                "Days since last culture": "No recent positive cultures, making an ongoing resistant infection less likely.",
-                            }
-                            if (
-                                "Ward resistance rate" in _sv["feature"]
-                                and _sv.get("feature_value") is not None
-                            ):
-                                _ward_name = _sv.get("ward_name", "This ward")
-                                _rate_pct  = round(float(_sv["feature_value"]) * 100, 1)
-                                explanation = (
-                                    f"Ward **{_ward_name}** has a **{_rate_pct}%** local resistance rate "
-                                    f"for this antibiotic. The model applies a more conservative estimate "
-                                    f"based on local epidemiology, even if this patient has no prior resistant results."
-                                )
-                            else:
-                                explanation = feature_map.get(_sv["feature"], _sv["feature"])
-                            st.markdown(
-                                f"<font color='{_col}'>{_dir}</font>: {explanation}",
-                                unsafe_allow_html=True,
-                            )
-
-                # Prior-resistance exclusions
-                _prior_excl = rec_data.get("prior_resistant_excluded", [])
-                if _prior_excl:
-                    st.info(
-                        "**Excluded (prior resistance documented):** "
-                        + ", ".join(_prior_excl)
-                    )
-
-                # AUC-suppressed models
-                _suppressed = rec_data.get("suppressed_models", [])
-                if _suppressed:
-                    with st.expander("Suppressed models (insufficient confidence)"):
-                        for _s in _suppressed:
-                            st.markdown(
-                                f"- **{_s['antibiotic']}** — *Insufficient model confidence — not shown* "
-                                f"(model AUC: {_s['val_auc']:.2f})",
-                                unsafe_allow_html=False,
-                            )
-
-                # Sparse-encoding–suppressed models
-                _sparse_sup = rec_data.get("sparse_suppressed", [])
-                if _sparse_sup:
-                    with st.expander("Suppressed (organism not characterised by training data)"):
-                        for _s in _sparse_sup:
-                            st.markdown(
-                                f"- **{_s['antibiotic']}** — {_s['reason']}",
-                                unsafe_allow_html=False,
-                            )
-
-    # ------------------------------------------------------------------
-    # QUICK PREDICTION MODE — organism-first, minimal input
-    # ------------------------------------------------------------------
-    elif _guidance_mode == "Quick Prediction":
-        render_quick_prediction(provider)
-
-    # ------------------------------------------------------------------
-    # MANUAL INPUT (TEST MODE) — post-training validation
-    # ------------------------------------------------------------------
-    else:
-        st.caption(
-            "Enter patient demographics and episode features manually. "
-            "Designed for post-training validation: look up a real M# in the LIS, "
-            "enter the features here, and compare the prediction to the actual result."
-        )
-        _man_rec_data, _man_form_values = render_manual_prediction(provider)
-        render_tester_notes(_man_rec_data, _man_form_values)
-
-
-# --- Tabs for remaining components ---
-tab5, tab6, tab7, tab8 = st.tabs(
-    ["Epidemiology Summary", "De-escalation Opportunities", "Stewardship KPIs", "Antibiogram Explorer"]
-)
-
-with tab5:
-    # --- Component 5: Epidemiology Summary ---
-    st.header("Local Epidemiology Summary")
-
-    # Independent filter controls — pre-filled from Component 4 but fully overridable
-    _all_organisms   = sorted(provider._df_long["organism"].dropna().unique().tolist())
-    _all_sample_types = sorted(provider._df_long["sample_type"].dropna().unique().tolist())
-    _all_hospitals   = ["All"] + sorted(provider._df_long["hospital"].dropna().unique().tolist())
-    _all_wards       = ["All"] + sorted(provider._df_long["ward"].dropna().unique().tolist())
-
-    _epi_col1, _epi_col2, _epi_col3, _epi_col4 = st.columns(4)
-    with _epi_col1:
-        _epi_org_default = (
-            _all_organisms.index(selected_organism)
-            if selected_organism in _all_organisms else 0
-        )
-        epi_organism = st.selectbox(
-            "Organism",
-            options=_all_organisms,
-            index=_epi_org_default,
-            key="epi_organism",
-        )
-    with _epi_col2:
-        _epi_st_default = (
-            _all_sample_types.index(selected_sample_type)
-            if selected_sample_type in _all_sample_types else 0
-        )
-        epi_sample_type = st.selectbox(
-            "Sample Type",
-            options=_all_sample_types,
-            index=_epi_st_default,
-            key="epi_sample_type",
-        )
-    with _epi_col3:
-        epi_hospital = st.selectbox(
-            "Hospital",
-            options=_all_hospitals,
-            index=0,
-            key="epi_hospital",
-        )
-    with _epi_col4:
-        epi_ward = st.selectbox(
-            "Ward",
-            options=_all_wards,
-            index=0,
-            key="epi_ward",
+        # ------------------------------------------------------------------
+        # Compute antibiogram
+        # ------------------------------------------------------------------
+        _ae_filter_final = ae_abx_filter if ae_abx_filter else None
+        ae_data = compute_antibiogram(
+            df_long                  = _ae_df,
+            aware_df                 = _ae_aware,
+            organism                 = ae_organism,
+            sample_type              = ae_sample_type,
+            lookback_days            = ae_lookback_days,
+            site                     = None,
+            ward                     = ae_ward if ae_ward != "All Wards" else None,
+            hospital                 = ae_hospital if ae_hospital != "All" else None,
+            antibiotic_filter        = _ae_filter_final,
+            high_resistance_threshold= _ae_threshold,
         )
 
-    epi_search_clicked = st.button(
-        "Epidemiology Search",
-        key="epi_search_btn",
-        type="primary",
-    )
-
-    if epi_search_clicked:
-        st.session_state["epi_last_query"] = {
-            "sample_type": epi_sample_type,
-            "organism": epi_organism,
-            "hospital": epi_hospital,
-            "ward": epi_ward,
-        }
-
-    epi_query = st.session_state.get("epi_last_query")
-    if not epi_query:
-        st.info("Select filters and click **Epidemiology Search** to load results.")
-    else:
-        if (
-            epi_query.get("sample_type") != epi_sample_type
-            or epi_query.get("organism") != epi_organism
-            or epi_query.get("hospital") != epi_hospital
-            or epi_query.get("ward") != epi_ward
-        ):
-            st.caption("Filters changed. Click **Epidemiology Search** to refresh results.")
-
-        _q_sample_type = epi_query.get("sample_type", epi_sample_type)
-        _q_organism = epi_query.get("organism", epi_organism)
-        _q_hospital = epi_query.get("hospital", "All")
-        _q_ward = epi_query.get("ward", "All")
-
-        epi_kwargs = {}
-        epi_sig = inspect.signature(provider.get_epidemiology_summary)
-        supports_ward = "ward" in epi_sig.parameters
-        supports_hospital = "hospital" in epi_sig.parameters
-        if supports_hospital and _q_hospital != "All":
-            epi_kwargs["hospital"] = _q_hospital
-        if supports_ward and _q_ward != "All":
-            epi_kwargs["ward"] = _q_ward
-
-        try:
-            epi_data = provider.get_epidemiology_summary(
-                _q_sample_type,
-                _q_organism,
-                **epi_kwargs,
-            )
-        except TypeError:
-            epi_data = provider.get_epidemiology_summary(
-                _q_sample_type,
-                _q_organism,
-            )
-            supports_ward = False
-            supports_hospital = False
-
-        if _q_hospital != "All" and not supports_hospital:
+        if ae_data.empty:
             st.warning(
-                "Hospital filtering is not supported by the current data provider. "
-                "Showing all hospitals for the selected filters."
-            )
-        if _q_ward != "All" and not supports_ward:
-            st.warning(
-                "Ward filtering is not supported by the current data provider. "
-                "Showing all wards for the selected organism and sample type."
-            )
-
-        # Last-updated timestamp (UI Change C)
-        _epi_max_date = getattr(provider, "_df_long", None)
-        if _epi_max_date is not None and "episode_date" in _epi_max_date.columns:
-            _last_updated = pd.to_datetime(_epi_max_date["episode_date"]).max()
-            if pd.notna(_last_updated):
-                st.caption(f"Data last updated: {_last_updated.strftime('%d/%m/%Y')}")
-
-        if not epi_data.empty:
-            _desc_parts = [f"**{_q_organism}**", f"**{_q_sample_type}** samples"]
-            if _q_hospital != "All" and supports_hospital:
-                _desc_parts.append(f"Hospital **{_q_hospital}**")
-            if _q_ward != "All" and supports_ward:
-                _desc_parts.append(f"Ward **{_q_ward}**")
-            st.markdown("Resistance rates for " + " · ".join(_desc_parts) + " (last 12 months).")
-            st.dataframe(
-                epi_data[[
-                    "antibiotic", "aware_category", "n_tested",
-                    "pct_resistant", "trend_direction"
-                ]].rename(columns={
-                    "antibiotic": "Antibiotic",
-                    "aware_category": "AWaRe",
-                    "n_tested": "N Tested",
-                    "pct_resistant": "% Resistant",
-                    "trend_direction": "Trend",
-                }),
-                width='stretch',
+                "No data for the selected combination. "
+                "Try broadening the filters (wider time period, different site/ward)."
             )
         else:
-            st.info("No epidemiology data available for this selection.")
-
-    # ------------------------------------------------------------------
-    # Feature A: AURA Export
-    # ------------------------------------------------------------------
-    _cfg = provider._cfg
-    if _cfg.get("app_features", {}).get("aura_export", False):
-        st.divider()
-        st.subheader("AURA Surveillance Export")
-        st.markdown(
-            "Generate an **AURA-compatible antibiogram summary** for national AMR "
-            "surveillance reporting. Covers released results only."
-        )
-
-        available_years = sorted(
-            provider._df_long["episode_date"].dt.year.dropna().unique().tolist(),
-            reverse=True,
-        )
-        col_yr, col_btn = st.columns([1, 3])
-        with col_yr:
-            selected_year = st.selectbox(
-                "Reporting Year",
-                options=available_years,
-                index=0,
-                key="aura_year",
+            # ------------------------------------------------------------------
+            # Summary metrics strip
+            # ------------------------------------------------------------------
+            _ae_m1, _ae_m2, _ae_m3, _ae_m4 = st.columns(4)
+            _ae_m1.metric("Antibiotics Shown",  len(ae_data))
+            _ae_m2.metric("Total Tests",        f"{int(ae_data['n_tested'].sum()):,}")
+            _ae_m3.metric(
+                "High-Resistance Antibiotics",
+                int(ae_data["high_resistance"].sum()),
+                help=f"% Resistant > {_ae_threshold:.0f}%",
+                delta_color="inverse" if ae_data["high_resistance"].any() else "off",
             )
-        with col_btn:
-            st.write("")
-            st.write("")
-            do_preview = st.button("Preview AURA Report", key="aura_preview_btn")
+            _ae_m4.metric(
+                "Time Period",
+                ae_period_label,
+            )
 
-        if do_preview:
-            with st.spinner("Building AURA summary ..."):
-                try:
-                    aura_preview = get_aura_preview(
-                        provider._df_long,
-                        provider._aware_df,
-                        _cfg,
-                        year=int(selected_year),
-                    )
-                    st.success(
-                        f"{len(aura_preview):,} rows · "
-                        f"{aura_preview['organism'].nunique()} organisms · "
-                        f"{aura_preview['antibiotic'].nunique()} antibiotics"
-                    )
-                    st.dataframe(aura_preview, use_container_width=True)
+            st.divider()
 
-                    hospital_id = _cfg.get("hospital_id", "HOSP")
-                    csv_bytes = aura_preview.to_csv(index=False).encode("utf-8")
-                    st.download_button(
-                        label="⬇ Download AURA Export CSV",
-                        data=csv_bytes,
-                        file_name=f"AURA_export_{hospital_id}_{selected_year}.csv",
-                        mime="text/csv",
-                        key="aura_download_btn",
-                    )
-                except Exception as exc:
-                    st.error(f"AURA export failed: {exc}")
+            # ------------------------------------------------------------------
+            # Resistance table with conditional row highlighting
+            # ------------------------------------------------------------------
+            st.subheader("Resistance Summary Table")
 
+            def _style_antibiogram(df: pd.DataFrame) -> pd.io.formats.style.Styler:
+                _aware_text = {
+                    "Access":         "#27ae60",
+                    "Watch":          "#e67e22",
+                    "Reserve":        "#e74c3c",
+                    "Not classified": "#95a5a6",
+                }
 
-with tab6:
-    # --- Component 6: De-escalation Opportunity List ---
-    st.header("De-escalation Opportunities")
-    st.markdown(
-        "Inpatients on Watch/Reserve antibiotics where an Access alternative is "
-        "predicted to be susceptible. Click **Run Analysis** to compute — this "
-        "scores every active patient and may take a moment."
-    )
+                def _row_style(row):
+                    if row.get("high_resistance", False):
+                        return ["background-color: #fdecea"] * len(row)
+                    return [""] * len(row)
 
-    if st.button("Run De-escalation Analysis", key="deesc_run_btn", type="primary"):
-        with st.spinner("Scoring active patients…"):
-            try:
-                st.session_state["deescalation_data"] = provider.get_deescalation_opportunities()
-            except Exception as _de_err:
-                st.error(f"De-escalation analysis failed: {_de_err}")
-                st.session_state["deescalation_data"] = None
+                def _aware_cell(val):
+                    col = _aware_text.get(val, "#555")
+                    return f"color: {col}; font-weight: bold;"
 
-    deescalation_data = st.session_state.get("deescalation_data")
+                def _pct_cell(val):
+                    try:
+                        if float(val) > _ae_threshold:
+                            return "color: #c0392b; font-weight: bold;"
+                    except (TypeError, ValueError):
+                        pass
+                    return ""
 
-    if deescalation_data is None:
-        st.info("Click **Run De-escalation Analysis** above to load results.")
-    elif deescalation_data.empty:
-        st.info("No de-escalation opportunities identified.")
-    else:
-        st.dataframe(
-            deescalation_data.rename(columns={
-                "patient_id": "Patient ID",
-                "ward": "Ward",
-                "current_antibiotic": "Current (Broad) Antibiotic",
-                "current_aware_category": "AWaRe",
-                "suggested_alternative": "Suggested (Narrow) Alternative",
-                "predicted_susceptibility_pct": "Predicted Susceptibility (%)",
-                "days_on_current_abx": "Days on Tx",
-                "organism": "Organism",
-            }),
-            width='stretch',
-        )
+                return (
+                    df.style
+                    .apply(_row_style, axis=1)
+                    .applymap(_aware_cell, subset=["AWaRe Category"])
+                    .applymap(_pct_cell,  subset=["% Resistant"])
+                )
 
-    # ------------------------------------------------------------------
-    # Feature C: NAPS Audit Export
-    # ------------------------------------------------------------------
-    _cfg = provider._cfg
-    if _cfg.get("app_features", {}).get("naps_export", False):
-        st.divider()
-        st.subheader("NAPS Prescribing Audit Export")
-        st.markdown(
-            "Pre-populate a **National Antimicrobial Prescribing Survey (NAPS)**"
-            "-style audit from the de-escalation opportunity list above."
-        )
+            _ae_display = ae_data[[
+                "antibiotic", "aware_category", "n_tested",
+                "pct_resistant", "trend_direction",
+            ]].rename(columns={
+                "antibiotic":      "Antibiotic",
+                "aware_category":  "AWaRe Category",
+                "n_tested":        "Total Tested",
+                "pct_resistant":   "% Resistant",
+                "trend_direction": "Trend",
+            })
 
-        if st.button("Build NAPS Audit", key="naps_build_btn"):
-            with st.spinner("Building NAPS audit ..."):
-                try:
-                    audit_df = build_naps_audit(
-                        deescalation_data,
-                        provider._aware_df,
-                        provider._df_long,
-                    )
-                    summary = get_audit_summary(audit_df)
+            # Attach high_resistance for row colouring (hidden from display)
+            _ae_display_styled = _ae_display.copy()
+            _ae_display_styled["high_resistance"] = ae_data["high_resistance"].values
 
-                    # Summary metrics
-                    nc1, nc2, nc3, nc4 = st.columns(4)
-                    nc1.metric("Total Rows",                  summary["total"])
-                    nc2.metric("De-escalation Opportunities", summary["de_escalation"])
-                    nc3.metric("Appropriate",                 summary["appropriate"])
-                    nc4.metric("No Data Available",           summary["no_data"])
+            st.dataframe(
+                _style_antibiogram(_ae_display_styled).hide(axis="columns", subset=["high_resistance"]),
+                width='stretch',
+                hide_index=True,
+            )
 
-                    # Colour-code audit_flag column
-                    flag_colours = {
-                        "De-escalation Opportunity": "background-color: #fff3cd",
-                        "Appropriate":               "background-color: #d4edda",
-                        "No Data Available":         "background-color: #f8d7da",
-                    }
+            # Inline PDF export — right-aligned action attached to the table above
+            _, _pdf_action = st.columns([4, 1])
+            with _pdf_action:
+                _pdf_clicked = st.button("Export table as PDF", key="ae_pdf_btn")
+            if _pdf_clicked:
+                with st.spinner("Building PDF …"):
+                    try:
+                        _ae_pdf_bytes = build_antibiogram_pdf(
+                            df                        = ae_data,
+                            organism                  = ae_organism,
+                            sample_type               = ae_sample_type,
+                            hospital_id               = _ae_cfg.get("hospital_id", "HOSP"),
+                            filters_meta              = {
+                                "Ward":        ae_ward,
+                                "Time period": ae_period_label,
+                            },
+                            high_resistance_threshold = _ae_threshold,
+                        )
+                        _ae_pdf_name = antibiogram_pdf_filename(ae_organism, ae_sample_type)
+                        st.download_button(
+                            label     = "⬇ Download PDF Antibiogram",
+                            data      = _ae_pdf_bytes,
+                            file_name = _ae_pdf_name,
+                            mime      = "application/pdf",
+                            key       = "ae_pdf_download",
+                        )
+                    except ImportError:
+                        st.error(
+                            "reportlab is required for PDF export. "
+                            "Run: `pip install reportlab>=4.0.0`"
+                        )
+                    except Exception as _exc:
+                        st.error(f"PDF generation failed: {_exc}")
 
-                    def _style_flag(val):
-                        return flag_colours.get(val, "")
+            if ae_data["high_resistance"].any():
+                st.caption(
+                    f"🔴 Rows highlighted in red: % Resistant > {_ae_threshold:.0f}% "
+                    "(threshold configurable in config.yaml → "
+                    "workflow.antibiogram_high_resistance_threshold)."
+                )
 
-                    st.dataframe(
-                        audit_df.style.applymap(
-                            _style_flag, subset=["audit_flag"]
-                        ).format({"episode_date": str}),
-                        width='stretch',
-                    )
-
-                    # Download button
-                    hospital_id = _cfg.get("hospital_id", "HOSP")
-                    from datetime import date as _date
-                    date_str  = _date.today().strftime("%Y-%m-%d")
-                    csv_bytes = audit_df.to_csv(index=False).encode("utf-8")
-                    st.download_button(
-                        label     = "⬇ Download NAPS Audit CSV",
-                        data      = csv_bytes,
-                        file_name = f"NAPS_audit_{hospital_id}_{date_str}.csv",
-                        mime      = "text/csv",
-                        key       = "naps_download_btn",
-                    )
-                except Exception as exc:
-                    st.error(f"NAPS export failed: {exc}")
+    st.divider()
+    sub_kpi, sub_aware_ref, sub_aura = st.tabs([
+        "Stewardship KPIs",
+        "WHO AWaRe Reference",
+        "AURA Surveillance Export",
+    ])
 
 
-with tab7:
+with sub_kpi:
     # --- Component 7: AWaRe Usage KPI Panel ---
     _cfg = provider._cfg
     if not _cfg.get("app_features", {}).get("aware_kpi_dashboard", False):
         st.info("AWaRe KPI Dashboard is disabled. "
                 "Set `app_features.aware_kpi_dashboard: true` in config.yaml to enable.")
     else:
-        st.header("7. AWaRe Usage KPI Dashboard")
+        st.header("AWaRe Usage KPI Dashboard")
         st.markdown(
             "Monitoring AWaRe antibiotic usage supports **NSQHS Standard 3** compliance. "
             f"WHO target: ≥ {TARGET_ACCESS_PCT:.0f}% Access · "
@@ -1091,37 +1660,77 @@ with tab7:
         )
 
         # ----------------------------------------------------------
-        # Filters
+        # Sample type still inherits from the Antibiogram Explorer.
+        # Hospital, Ward, and Time Period have their own KPI-local widgets.
         # ----------------------------------------------------------
-        filter_opts = get_filter_options(provider._df_long)
-        f_col1, f_col2, f_col3, f_col4 = st.columns(4)
-        with f_col1:
+        _ae_st = st.session_state.get("ae_sample_type", "All")
+
+        # ----------------------------------------------------------
+        # KPI-local Hospital, Ward, and Time Period filters
+        # ----------------------------------------------------------
+        _kpi_hw1, _kpi_hw2, _kpi_hw3 = st.columns(3)
+        with _kpi_hw1:
+            _kpi_hosp_opts = ["All"] + (
+                sorted(provider._df_long["hospital"].dropna().unique().tolist())
+                if "hospital" in provider._df_long.columns else []
+            )
             kpi_hospital = st.selectbox(
-                "Filter by Hospital", options=filter_opts.get("hospitals", ["All"]),
-                index=0, key="kpi_hospital"
+                "Hospital",
+                options=_kpi_hosp_opts,
+                index=0,
+                key="kpi_hospital_filter",
+                help="Filter KPIs to a specific hospital.",
             )
-        with f_col2:
+        with _kpi_hw2:
+            _kpi_ward_opts = ["All Wards"] + sorted(
+                provider._df_long["ward"].dropna().unique().tolist()
+            )
             kpi_ward = st.selectbox(
-                "Filter by Ward", options=filter_opts["wards"], index=0, key="kpi_ward"
+                "Ward",
+                options=_kpi_ward_opts,
+                index=0,
+                key="kpi_ward_filter",
+                help="Filter KPIs to a specific ward (e.g. ICU).",
             )
-        with f_col3:
-            kpi_sample = st.selectbox(
-                "Filter by Sample Type", options=filter_opts["sample_types"],
-                index=0, key="kpi_sample"
+        with _kpi_hw3:
+            _kpi_period_keys = list(TIME_PERIOD_OPTIONS.keys())
+            _kpi_default_period_idx = (
+                _kpi_period_keys.index("Last 12 months")
+                if "Last 12 months" in _kpi_period_keys else 0
             )
-        with f_col4:
-            kpi_organism = st.selectbox(
-                "Filter by Organism", options=filter_opts["organisms"],
-                index=0, key="kpi_organism"
+            kpi_time_period = st.selectbox(
+                "Time Period",
+                options=_kpi_period_keys,
+                index=_kpi_default_period_idx,
+                key="kpi_time_period",
+                help="Restrict KPI metrics to events within this period.",
             )
+
+        _lookback_days = TIME_PERIOD_OPTIONS[kpi_time_period]
+        filter_hospital    = kpi_hospital if kpi_hospital != "All" else None
+        filter_ward        = kpi_ward if kpi_ward != "All Wards" else None
+        filter_sample_type = _ae_st  if _ae_st not in ("All", "") else None
+        filter_organisms   = None
+
+        # Active-filters caption — surfaces the active filter chain so users
+        # understand why the metrics differ from defaults.
+        _cap_parts = []
+        if filter_sample_type: _cap_parts.append(f"sample={filter_sample_type}")
+        if filter_ward:        _cap_parts.append(f"ward={filter_ward}")
+        if filter_hospital:    _cap_parts.append(f"hospital={filter_hospital}")
+        _cap_parts.append(f"window={kpi_time_period}")
+        st.caption("Filtered cohort: " + " · ".join(_cap_parts))
 
         kpi_args = dict(
             df_long            = provider._df_long,
             aware_df           = provider._aware_df,
-            filter_hospital    = kpi_hospital if kpi_hospital != "All" else None,
-            filter_ward        = kpi_ward if kpi_ward != "All" else None,
-            filter_sample_type = kpi_sample if kpi_sample != "All" else None,
-            filter_organism    = kpi_organism if kpi_organism != "All" else None,
+            filter_hospital    = filter_hospital,
+            filter_ward        = filter_ward,
+            filter_sample_type = filter_sample_type,
+            filter_organisms   = None,
+            filter_site        = None,
+            filter_antibiotics = None,
+            lookback_days      = _lookback_days,
         )
 
         # ----------------------------------------------------------
@@ -1132,10 +1741,12 @@ with tab7:
         trend_df  = compute_monthly_access_trend(
             provider._df_long, provider._aware_df,
             months=24,
-            filter_hospital    = kpi_args["filter_hospital"],
-            filter_ward        = kpi_args["filter_ward"],
-            filter_sample_type = kpi_args["filter_sample_type"],
-            filter_organism    = kpi_args["filter_organism"],
+            filter_hospital    = filter_hospital,
+            filter_ward        = filter_ward,
+            filter_sample_type = filter_sample_type,
+            filter_organisms   = None,
+            filter_site        = None,
+            filter_antibiotics = None,
         )
 
         st.divider()
@@ -1283,304 +1894,272 @@ with tab7:
                 st.plotly_chart(line_fig, use_container_width=True)
 
 
-# ==========================================================================
-# Tab 8 — Antibiogram Explorer (Feature E)
-# ==========================================================================
-with tab8:
-    st.header("Antibiogram Explorer")
+with sub_aware_ref:
+    st.header("WHO AWaRe Antibiotic Classification")
     st.markdown(
-        "Interactive local antibiogram — filter by organism, sample type, site, "
-        "ward and time period. Use the **Export as PDF** button to generate a "
-        "report that replaces the hospital's static annual antibiogram."
+        "Reference table of WHO AWaRe 2023 antibiotic classifications. "
+        "Use the filters below to explore antibiotics by class, ATC code, or category."
     )
 
-    _ae_cfg  = provider._cfg
-    _ae_df   = provider._df_long
-    _ae_aware = provider._aware_df
-    _ae_threshold = float(
-        _ae_cfg.get("workflow", {}).get("antibiogram_high_resistance_threshold", 20)
-    )
-    _ae_min_records = int(
-        _ae_cfg.get("model", {}).get("organism_min_frequency", 50)
-    )
+    # Load the WHO AWaRe classification CSV.
+    # Encoding is latin-1 — the file ships with non-breaking spaces (0xa0)
+    # in some antibiotic names, which the default utf-8 decoder rejects.
+    _aware_ref_path = Path(__file__).parent / "data" / "WHO AWaRe classification.csv"
+    try:
+        _aware_ref_df = pd.read_csv(_aware_ref_path, encoding="latin-1")
+    except FileNotFoundError:
+        st.error(f"WHO AWaRe classification file not found at: {_aware_ref_path}")
+        _aware_ref_df = None
 
-    # ------------------------------------------------------------------
-    # Filter row 1: Organism | Sample Type | Site | Ward
-    # ------------------------------------------------------------------
-    _ae_organisms = get_antibiogram_organisms(_ae_df, min_records=_ae_min_records)
-    if not _ae_organisms:
-        st.info("No organism data available. Ensure data has been loaded.")
-    else:
+    if _aware_ref_df is not None:
+        # Normalise column names (strip whitespace)
+        _aware_ref_df.columns = [c.strip() for c in _aware_ref_df.columns]
 
-        _ae_f1, _ae_f2, _ae_f3, _ae_f4, _ae_f5 = st.columns(5)
+        # ------------------------------------------------------------------
+        # Filter row: Antibiotic (text) | Class (multiselect) | Category (multiselect)
+        # ------------------------------------------------------------------
+        _wr_f1, _wr_f2, _wr_f3, _wr_f4 = st.columns([2, 2, 2, 1])
 
-        with _ae_f1:
-            ae_organism = st.selectbox(
-                "Organism",
-                options=_ae_organisms,
-                index=0,
-                key="ae_organism",
-                help=f"Organisms with ≥ {_ae_min_records} released results.",
-            )
-
-        with _ae_f2:
-            _ae_sample_types = ["All"] + sorted(
-                _ae_df["sample_type"].dropna().unique().tolist()
-            )
-            ae_sample_type = st.selectbox(
-                "Sample Type",
-                options=_ae_sample_types,
-                index=0,
-                key="ae_sample_type",
+        with _wr_f1:
+            wr_antibiotic = st.text_input(
+                "Antibiotic",
+                value="",
+                key="wr_antibiotic",
+                placeholder="e.g. Amoxicillin",
+                help="Filter by antibiotic name (case-insensitive, partial match).",
             )
 
-        with _ae_f3:
-            _ae_sites = ["All"] + (
-                sorted(_ae_df["site"].dropna().unique().tolist())
-                if "site" in _ae_df.columns
-                else []
-            )
-            ae_site = st.selectbox(
-                "Site",
-                options=_ae_sites,
-                index=0,
-                key="ae_site",
-                help="Leave as 'All' to include all collection sites.",
+        with _wr_f2:
+            _wr_all_classes = sorted(_aware_ref_df["Class"].dropna().unique().tolist())
+            wr_classes = st.multiselect(
+                "Class",
+                options=_wr_all_classes,
+                default=[],
+                key="wr_class",
+                help="Filter by antibiotic class. Leave empty to include all classes.",
             )
 
-        with _ae_f4:
-            _ae_wards = ["All Wards"] + sorted(
-                _ae_df["ward"].dropna().unique().tolist()
-            )
-            ae_ward = st.selectbox(
-                "Ward",
-                options=_ae_wards,
-                index=0,
-                key="ae_ward",
+        with _wr_f3:
+            _wr_all_atc = sorted(_aware_ref_df["ATC code"].dropna().unique().tolist())
+            wr_atc = st.text_input(
+                "ATC Code",
+                value="",
+                key="wr_atc",
+                placeholder="e.g. J01CA04",
+                help="Filter by ATC code (case-insensitive, partial match).",
             )
 
-        with _ae_f5:
-            _ae_hospitals = ["All"] + (
-                sorted(_ae_df["hospital"].dropna().unique().tolist())
-                if "hospital" in _ae_df.columns
-                else []
-            )
-            ae_hospital = st.selectbox(
-                "Hospital",
-                options=_ae_hospitals,
-                index=0,
-                key="ae_hospital",
-                help="Leave as 'All' to include all hospitals.",
+        with _wr_f4:
+            wr_categories = st.multiselect(
+                "Category",
+                options=["Access", "Watch", "Reserve"],
+                default=[],
+                key="wr_category",
+                help="Filter by WHO AWaRe category. Leave empty to include all categories.",
             )
 
         # ------------------------------------------------------------------
-        # Filter row 2: Time period | Antibiotic multiselect
+        # Apply filters
         # ------------------------------------------------------------------
-        _ae_f5, _ae_f6 = st.columns([1, 3])
+        _wr_filtered = _aware_ref_df.copy()
 
-        with _ae_f5:
-            ae_period_label = st.selectbox(
-                "Time Period",
-                options=list(TIME_PERIOD_OPTIONS.keys()),
-                index=2,   # default: Last 12 months
-                key="ae_period",
-            )
-            ae_lookback_days = TIME_PERIOD_OPTIONS[ae_period_label]
-
-        with _ae_f6:
-            # Dynamic antibiotic list for this organism + sample type + site + ward
-            _ae_abx_opts = get_antibiogram_antibiotics(
-                _ae_df,
-                organism    = ae_organism,
-                sample_type = ae_sample_type if ae_sample_type != "All" else None,
-                site        = ae_site if ae_site != "All" else None,
-                ward        = ae_ward if ae_ward != "All Wards" else None,
-                hospital    = ae_hospital if ae_hospital != "All" else None,
-            )
-
-            # Select All / Clear All buttons
-            _ae_btn1, _ae_btn2, _ae_abx_col = st.columns([1, 1, 8])
-            with _ae_btn1:
-                if st.button("Select All", key="ae_abx_select_all"):
-                    st.session_state["ae_abx_selection"] = _ae_abx_opts
-            with _ae_btn2:
-                if st.button("Clear All", key="ae_abx_clear_all"):
-                    st.session_state["ae_abx_selection"] = []
-
-            # Initialise / reset selection when organism/sample type changes
-            _ae_state_key = f"ae_abx_{ae_organism}_{ae_sample_type}"
-            if st.session_state.get("_ae_last_key") != _ae_state_key:
-                st.session_state["ae_abx_selection"] = _ae_abx_opts
-                st.session_state["_ae_last_key"]     = _ae_state_key
-
-            with _ae_abx_col:
-                ae_abx_filter = st.multiselect(
-                    "Antibiotics (leave empty = all)",
-                    options  = _ae_abx_opts,
-                    default  = st.session_state.get("ae_abx_selection", _ae_abx_opts),
-                    key      = "ae_abx_widget",
-                    help     = "Populated dynamically from organism + sample type combination.",
+        if wr_antibiotic.strip():
+            _wr_filtered = _wr_filtered[
+                _wr_filtered["Antibiotic"].str.contains(
+                    wr_antibiotic.strip(), case=False, na=False
                 )
-            st.session_state["ae_abx_selection"] = ae_abx_filter
+            ]
+        if wr_classes:
+            _wr_filtered = _wr_filtered[_wr_filtered["Class"].isin(wr_classes)]
+        if wr_atc.strip():
+            _wr_filtered = _wr_filtered[
+                _wr_filtered["ATC code"].str.contains(
+                    wr_atc.strip(), case=False, na=False
+                )
+            ]
+        if wr_categories:
+            _wr_filtered = _wr_filtered[_wr_filtered["Category"].isin(wr_categories)]
+
+        st.caption(f"Showing {len(_wr_filtered):,} of {len(_aware_ref_df):,} antibiotics.")
 
         # ------------------------------------------------------------------
-        # Compute antibiogram
+        # Colour-code the Category column by AWaRe tier
         # ------------------------------------------------------------------
-        _ae_filter_final = ae_abx_filter if ae_abx_filter else None
-        ae_data = compute_antibiogram(
-            df_long                  = _ae_df,
-            aware_df                 = _ae_aware,
-            organism                 = ae_organism,
-            sample_type              = ae_sample_type,
-            lookback_days            = ae_lookback_days,
-            site                     = ae_site if ae_site != "All" else None,
-            ward                     = ae_ward if ae_ward != "All Wards" else None,
-            hospital                 = ae_hospital if ae_hospital != "All" else None,
-            antibiotic_filter        = _ae_filter_final,
-            high_resistance_threshold= _ae_threshold,
+        _AWARE_COLOURS = {
+            "Access":  "background-color: #d4edda; color: #155724;",
+            "Watch":   "background-color: #fff3cd; color: #856404;",
+            "Reserve": "background-color: #f8d7da; color: #721c24;",
+        }
+
+        def _style_aware_category(val):
+            return _AWARE_COLOURS.get(val, "")
+
+        _wr_styled = (
+            _wr_filtered.reset_index(drop=True)
+            .style
+            .applymap(_style_aware_category, subset=["Category"])
         )
 
-        if ae_data.empty:
-            st.warning(
-                "No data for the selected combination. "
-                "Try broadening the filters (wider time period, different site/ward)."
+        st.dataframe(_wr_styled, use_container_width=True, hide_index=True)
+
+
+with sub_aura:
+    # ------------------------------------------------------------------
+    # Feature A: AURA Export
+    # ------------------------------------------------------------------
+    _cfg = provider._cfg
+    if _cfg.get("app_features", {}).get("aura_export", False):
+        st.divider()
+        st.subheader("AURA Surveillance Export")
+        st.markdown(
+            "Generate an **AURA-compatible antibiogram summary** for national AMR "
+            "surveillance reporting. Covers released results only."
+        )
+
+        available_years = sorted(
+            provider._df_long["episode_date"].dt.year.dropna().unique().tolist(),
+            reverse=True,
+        )
+        col_yr, col_btn = st.columns([1, 3])
+        with col_yr:
+            selected_year = st.selectbox(
+                "Reporting Year",
+                options=available_years,
+                index=0,
+                key="aura_year",
             )
-        else:
-            # ------------------------------------------------------------------
-            # Summary metrics strip
-            # ------------------------------------------------------------------
-            _ae_m1, _ae_m2, _ae_m3, _ae_m4 = st.columns(4)
-            _ae_m1.metric("Antibiotics Shown",  len(ae_data))
-            _ae_m2.metric("Total Tests",        f"{int(ae_data['n_tested'].sum()):,}")
-            _ae_m3.metric(
-                "High-Resistance Antibiotics",
-                int(ae_data["high_resistance"].sum()),
-                help=f"% Resistant > {_ae_threshold:.0f}%",
-                delta_color="inverse" if ae_data["high_resistance"].any() else "off",
-            )
-            _ae_m4.metric(
-                "Time Period",
-                ae_period_label,
-            )
+        with col_btn:
+            st.write("")
+            st.write("")
+            do_preview = st.button("Preview AURA Report", key="aura_preview_btn")
 
-            st.divider()
+        if do_preview:
+            with st.spinner("Building AURA summary ..."):
+                try:
+                    aura_preview = get_aura_preview(
+                        provider._df_long,
+                        provider._aware_df,
+                        _cfg,
+                        year=int(selected_year),
+                    )
+                    st.success(
+                        f"{len(aura_preview):,} rows · "
+                        f"{aura_preview['organism'].nunique()} organisms · "
+                        f"{aura_preview['antibiotic'].nunique()} antibiotics"
+                    )
+                    st.dataframe(aura_preview, use_container_width=True)
 
-            # ------------------------------------------------------------------
-            # Resistance table with conditional row highlighting
-            # ------------------------------------------------------------------
-            st.subheader("Resistance Summary Table")
+                    hospital_id = _cfg.get("hospital_id", "HOSP")
+                    csv_bytes = aura_preview.to_csv(index=False).encode("utf-8")
+                    st.download_button(
+                        label="⬇ Download AURA Export CSV",
+                        data=csv_bytes,
+                        file_name=f"AURA_export_{hospital_id}_{selected_year}.csv",
+                        mime="text/csv",
+                        key="aura_download_btn",
+                    )
+                except Exception as exc:
+                    st.error(f"AURA export failed: {exc}")
 
-            def _style_antibiogram(df: pd.DataFrame) -> pd.io.formats.style.Styler:
-                _aware_text = {
-                    "Access":         "#27ae60",
-                    "Watch":          "#e67e22",
-                    "Reserve":        "#e74c3c",
-                    "Not classified": "#95a5a6",
-                }
 
-                def _row_style(row):
-                    if row.get("high_resistance", False):
-                        return ["background-color: #fdecea"] * len(row)
-                    return [""] * len(row)
+# --- DE-ESCALATION TAB COMMENTED OUT ---
+# with tab6:
+#     # --- Component 6: De-escalation Opportunity List ---
+#     st.header("De-escalation Opportunities")
+#     st.markdown(
+#         "Inpatients on Watch/Reserve antibiotics where an Access alternative is "
+#         "predicted to be susceptible. Click **Run Analysis** to compute — this "
+#         "scores every active patient and may take a moment."
+#     )
+#
+#     if st.button("Run De-escalation Analysis", key="deesc_run_btn", type="primary"):
+#         with st.spinner("Scoring active patients…"):
+#             try:
+#                 st.session_state["deescalation_data"] = provider.get_deescalation_opportunities()
+#             except Exception as _de_err:
+#                 st.error(f"De-escalation analysis failed: {_de_err}")
+#                 st.session_state["deescalation_data"] = None
+#
+#     deescalation_data = st.session_state.get("deescalation_data")
+#
+#     if deescalation_data is None:
+#         st.info("Click **Run De-escalation Analysis** above to load results.")
+#     elif deescalation_data.empty:
+#         st.info("No de-escalation opportunities identified.")
+#     else:
+#         st.dataframe(
+#             deescalation_data.rename(columns={
+#                 "patient_id": "Patient ID",
+#                 "ward": "Ward",
+#                 "current_antibiotic": "Current (Broad) Antibiotic",
+#                 "current_aware_category": "AWaRe",
+#                 "suggested_alternative": "Suggested (Narrow) Alternative",
+#                 "predicted_susceptibility_pct": "Predicted Susceptibility (%)",
+#                 "days_on_current_abx": "Days on Tx",
+#                 "organism": "Organism",
+#             }),
+#             width='stretch',
+#         )
+#
+#     # ------------------------------------------------------------------
+#     # Feature C: NAPS Audit Export
+#     # ------------------------------------------------------------------
+#     _cfg = provider._cfg
+#     if _cfg.get("app_features", {}).get("naps_export", False):
+#         st.divider()
+#         st.subheader("NAPS Prescribing Audit Export")
+#         st.markdown(
+#             "Pre-populate a **National Antimicrobial Prescribing Survey (NAPS)**"
+#             "-style audit from the de-escalation opportunity list above."
+#         )
+#
+#         if st.button("Build NAPS Audit", key="naps_build_btn"):
+#             with st.spinner("Building NAPS audit ..."):
+#                 try:
+#                     audit_df = build_naps_audit(
+#                         deescalation_data,
+#                         provider._aware_df,
+#                         provider._df_long,
+#                     )
+#                     summary = get_audit_summary(audit_df)
+#
+#                     # Summary metrics
+#                     nc1, nc2, nc3, nc4 = st.columns(4)
+#                     nc1.metric("Total Rows",                  summary["total"])
+#                     nc2.metric("De-escalation Opportunities", summary["de_escalation"])
+#                     nc3.metric("Appropriate",                 summary["appropriate"])
+#                     nc4.metric("No Data Available",           summary["no_data"])
+#
+#                     # Colour-code audit_flag column
+#                     flag_colours = {
+#                         "De-escalation Opportunity": "background-color: #fff3cd",
+#                         "Appropriate":               "background-color: #d4edda",
+#                         "No Data Available":         "background-color: #f8d7da",
+#                     }
+#
+#                     def _style_flag(val):
+#                         return flag_colours.get(val, "")
+#
+#                     st.dataframe(
+#                         audit_df.style.applymap(
+#                             _style_flag, subset=["audit_flag"]
+#                         ).format({"episode_date": str}),
+#                         width='stretch',
+#                     )
+#
+#                     # Download button
+#                     hospital_id = _cfg.get("hospital_id", "HOSP")
+#                     from datetime import date as _date
+#                     date_str  = _date.today().strftime("%Y-%m-%d")
+#                     csv_bytes = audit_df.to_csv(index=False).encode("utf-8")
+#                     st.download_button(
+#                         label     = "⬇ Download NAPS Audit CSV",
+#                         data      = csv_bytes,
+#                         file_name = f"NAPS_audit_{hospital_id}_{date_str}.csv",
+#                         mime      = "text/csv",
+#                         key       = "naps_download_btn",
+#                     )
+#                 except Exception as exc:
+#                     st.error(f"NAPS export failed: {exc}")
+# --- END DE-ESCALATION TAB COMMENTED OUT ---
 
-                def _aware_cell(val):
-                    col = _aware_text.get(val, "#555")
-                    return f"color: {col}; font-weight: bold;"
-
-                def _pct_cell(val):
-                    try:
-                        if float(val) > _ae_threshold:
-                            return "color: #c0392b; font-weight: bold;"
-                    except (TypeError, ValueError):
-                        pass
-                    return ""
-
-                return (
-                    df.style
-                    .apply(_row_style, axis=1)
-                    .applymap(_aware_cell, subset=["AWaRe Category"])
-                    .applymap(_pct_cell,  subset=["% Resistant"])
-                )
-
-            _ae_display = ae_data[[
-                "antibiotic", "aware_category", "n_tested",
-                "pct_resistant", "trend_direction",
-            ]].rename(columns={
-                "antibiotic":      "Antibiotic",
-                "aware_category":  "AWaRe Category",
-                "n_tested":        "Total Tested",
-                "pct_resistant":   "% Resistant",
-                "trend_direction": "Trend",
-            })
-
-            # Attach high_resistance for row colouring (hidden from display)
-            _ae_display_styled = _ae_display.copy()
-            _ae_display_styled["high_resistance"] = ae_data["high_resistance"].values
-
-            st.dataframe(
-                _style_antibiogram(_ae_display_styled).hide(axis="columns", subset=["high_resistance"]),
-                width='stretch',
-                hide_index=True,
-            )
-
-            if ae_data["high_resistance"].any():
-                st.caption(
-                    f"🔴 Rows highlighted in red: % Resistant > {_ae_threshold:.0f}% "
-                    "(threshold configurable in config.yaml → "
-                    "workflow.antibiogram_high_resistance_threshold)."
-                )
-
-            st.divider()
-
-            # ------------------------------------------------------------------
-            # Bar chart
-            # ------------------------------------------------------------------
-            st.subheader("Resistance Bar Chart")
-            ae_chart = build_resistance_bar_chart(
-                ae_data,
-                high_resistance_threshold = _ae_threshold,
-            )
-            st.plotly_chart(ae_chart, use_container_width=True)
-
-            st.divider()
-
-            # ------------------------------------------------------------------
-            # PDF Export
-            # ------------------------------------------------------------------
-            st.subheader("Export as PDF")
-            st.markdown(
-                "Generate a formatted antibiogram report for clinical distribution. "
-                "This replaces the hospital's annual static PDF antibiogram."
-            )
-
-            if st.button("Generate PDF Report", key="ae_pdf_btn", type="primary"):
-                with st.spinner("Building PDF …"):
-                    try:
-                        _ae_pdf_bytes = build_antibiogram_pdf(
-                            df                        = ae_data,
-                            organism                  = ae_organism,
-                            sample_type               = ae_sample_type,
-                            hospital_id               = _ae_cfg.get("hospital_id", "HOSP"),
-                            filters_meta              = {
-                                "Site":        ae_site,
-                                "Ward":        ae_ward,
-                                "Time period": ae_period_label,
-                            },
-                            high_resistance_threshold = _ae_threshold,
-                        )
-                        _ae_pdf_name = antibiogram_pdf_filename(ae_organism, ae_sample_type)
-                        st.success(f"PDF ready: {_ae_pdf_name}")
-                        st.download_button(
-                            label     = "⬇ Download PDF Antibiogram",
-                            data      = _ae_pdf_bytes,
-                            file_name = _ae_pdf_name,
-                            mime      = "application/pdf",
-                            key       = "ae_pdf_download",
-                        )
-                    except ImportError:
-                        st.error(
-                            "reportlab is required for PDF export. "
-                            "Run: `pip install reportlab>=4.0.0`"
-                        )
-                    except Exception as _exc:
-                        st.error(f"PDF generation failed: {_exc}")

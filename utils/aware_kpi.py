@@ -20,7 +20,7 @@ Reference
 """
 
 import logging
-from typing import Optional
+from typing import List, Optional
 
 import pandas as pd
 
@@ -48,41 +48,26 @@ TARGET_RESERVE_PCT = 10.0   # best-practice upper bound
 def compute_aware_breakdown(
     df_long: pd.DataFrame,
     aware_df: pd.DataFrame,
-    filter_ward: Optional[str]        = None,
-    filter_sample_type: Optional[str] = None,
-    filter_organism: Optional[str]    = None,
-    lookback_days: int                = 365,
-    filter_hospital: Optional[str]    = None,
+    filter_ward: Optional[str]               = None,
+    filter_sample_type: Optional[str]        = None,
+    filter_organisms: Optional[List[str]]    = None,
+    lookback_days: int                       = 365,
+    filter_hospital: Optional[str]           = None,
+    filter_site: Optional[str]               = None,
+    filter_antibiotics: Optional[List[str]]  = None,
 ) -> pd.DataFrame:
     """
     Count released antibiotic-use events per AWaRe category for the
     given look-back window and optional filters.
 
-    Parameters
-    ----------
-    df_long : pd.DataFrame
-        Full long-format dataset from load_and_prepare().
-    aware_df : pd.DataFrame
-        AWaRe mapping (columns: antibiotic, aware_category).
-    filter_hospital : str, optional
-        Restrict to this hospital (exact match, case-insensitive).
-    filter_ward : str, optional
-        Restrict to this ward (exact match, case-insensitive).
-    filter_sample_type : str, optional
-        Restrict to this sample type.
-    filter_organism : str, optional
-        Restrict to this organism.
-    lookback_days : int
-        How many calendar days back from the latest episode date to include.
-
     Returns
     -------
-    pd.DataFrame with columns:
-        aware_category, count, pct
-    Ordered by AWARE_ORDER.
+    pd.DataFrame with columns: aware_category, count, pct  (ordered by AWARE_ORDER).
     """
-    df = _filter_released(df_long, filter_ward, filter_sample_type,
-                          filter_organism, lookback_days, filter_hospital)
+    df = _filter_released(
+        df_long, filter_ward, filter_sample_type, filter_organisms,
+        lookback_days, filter_hospital, filter_site, filter_antibiotics,
+    )
     if df.empty:
         return _empty_breakdown()
 
@@ -102,54 +87,41 @@ def compute_aware_breakdown(
 def compute_aware_kpis(
     df_long: pd.DataFrame,
     aware_df: pd.DataFrame,
-    filter_ward: Optional[str]        = None,
-    filter_sample_type: Optional[str] = None,
-    filter_organism: Optional[str]    = None,
-    lookback_days: int                = 365,
-    filter_hospital: Optional[str]    = None,
+    filter_ward: Optional[str]               = None,
+    filter_sample_type: Optional[str]        = None,
+    filter_organisms: Optional[List[str]]    = None,
+    lookback_days: int                       = 365,
+    filter_hospital: Optional[str]           = None,
+    filter_site: Optional[str]               = None,
+    filter_antibiotics: Optional[List[str]]  = None,
 ) -> dict:
     """
     Return a dict of headline KPI values for the KPI card display.
-
-    Keys
-    ----
-    access_pct        : float   – Access % current period
-    reserve_pct       : float   – Reserve % current period
-    access_target     : float   – 60.0
-    reserve_target    : float   – 10.0
-    access_on_target  : bool    – access_pct >= target
-    reserve_on_target : bool    – reserve_pct < target
-    trend             : str     – "↑", "↓", or "→"  (Access% vs prior period)
-    prior_access_pct  : float   – Access % prior period
-    total_events      : int     – total released results in current period
     """
     breakdown = compute_aware_breakdown(
-        df_long, aware_df, filter_ward, filter_sample_type,
-        filter_organism, lookback_days, filter_hospital,
+        df_long, aware_df,
+        filter_ward=filter_ward,
+        filter_sample_type=filter_sample_type,
+        filter_organisms=filter_organisms,
+        lookback_days=lookback_days,
+        filter_hospital=filter_hospital,
+        filter_site=filter_site,
+        filter_antibiotics=filter_antibiotics,
     )
 
     access_pct  = _pct_for(breakdown, "Access")
     reserve_pct = _pct_for(breakdown, "Reserve")
     total       = int(breakdown["count"].sum())
 
-    # Prior-period comparison (same length window, immediately before)
-    prior_breakdown = compute_aware_breakdown(
-        df_long, aware_df, filter_ward, filter_sample_type,
-        filter_organism,
-        lookback_days=lookback_days * 2,   # pull double the window …
-        filter_hospital=filter_hospital,
-    )
-    # … then subtract the current-period counts to get the prior half
-    # (simpler than slicing by date twice — acceptable for a KPI trend)
-    prior_all = compute_aware_breakdown(
-        df_long, aware_df, filter_ward, filter_sample_type,
-        filter_organism,
+    prior_access_pct = _compute_prior_access(
+        df_long, aware_df,
+        filter_ward=filter_ward,
+        filter_sample_type=filter_sample_type,
+        filter_organisms=filter_organisms,
         lookback_days=lookback_days,
         filter_hospital=filter_hospital,
-    )
-    prior_access_pct = _compute_prior_access(
-        df_long, aware_df, filter_ward, filter_sample_type,
-        filter_organism, lookback_days, filter_hospital,
+        filter_site=filter_site,
+        filter_antibiotics=filter_antibiotics,
     )
 
     delta = access_pct - prior_access_pct
@@ -176,26 +148,28 @@ def compute_aware_kpis(
 def compute_monthly_access_trend(
     df_long: pd.DataFrame,
     aware_df: pd.DataFrame,
-    months: int                       = 24,
-    filter_ward: Optional[str]        = None,
-    filter_sample_type: Optional[str] = None,
-    filter_organism: Optional[str]    = None,
-    filter_hospital: Optional[str]    = None,
+    months: int                              = 24,
+    filter_ward: Optional[str]               = None,
+    filter_sample_type: Optional[str]        = None,
+    filter_organisms: Optional[List[str]]    = None,
+    filter_hospital: Optional[str]           = None,
+    filter_site: Optional[str]               = None,
+    filter_antibiotics: Optional[List[str]]  = None,
 ) -> pd.DataFrame:
     """
     Compute monthly Access% for the last ``months`` calendar months.
 
     Returns
     -------
-    pd.DataFrame with columns:
-        month_start (Timestamp), access_pct (float), total_events (int)
-    Ordered chronologically.  Months with zero released results are
-    included with access_pct = NaN so the chart shows a gap.
+    pd.DataFrame with columns: month_start (Timestamp), access_pct (float), total_events (int).
+    Months with zero released results are included with access_pct = NaN.
     """
     df = _filter_released(
-        df_long, filter_ward, filter_sample_type, filter_organism,
-        lookback_days=months * 31,   # generous window
+        df_long, filter_ward, filter_sample_type, filter_organisms,
+        lookback_days=months * 31,
         filter_hospital=filter_hospital,
+        filter_site=filter_site,
+        filter_antibiotics=filter_antibiotics,
     )
     if df.empty:
         return pd.DataFrame(columns=["month_start", "access_pct", "total_events"])
@@ -204,7 +178,6 @@ def compute_monthly_access_trend(
 
     df["month_start"] = df["episode_date"].dt.to_period("M").dt.to_timestamp()
 
-    # Build a complete month spine for the requested window
     max_date  = df_long["episode_date"].max()
     spine_end = max_date.to_period("M").to_timestamp()
     spine_beg = (max_date - pd.DateOffset(months=months)).to_period("M").to_timestamp()
@@ -220,7 +193,6 @@ def compute_monthly_access_trend(
     )
     monthly.index.name = None
 
-    # Ensure all category columns exist
     for cat in AWARE_ORDER:
         if cat not in monthly.columns:
             monthly[cat] = 0
@@ -236,10 +208,6 @@ def compute_monthly_access_trend(
 def get_filter_options(df_long: pd.DataFrame) -> dict:
     """
     Return sorted lists of available filter values for the KPI sidebar.
-
-    Returns
-    -------
-    dict with keys: hospitals, wards, sample_types, organisms
     """
     hospitals    = ["All"] + sorted(df_long["hospital"].dropna().unique().tolist()) if "hospital" in df_long.columns else ["All"]
     wards        = ["All"] + sorted(df_long["ward"].dropna().unique().tolist())
@@ -256,9 +224,11 @@ def _filter_released(
     df_long: pd.DataFrame,
     filter_ward: Optional[str],
     filter_sample_type: Optional[str],
-    filter_organism: Optional[str],
+    filter_organisms: Optional[List[str]],
     lookback_days: int,
-    filter_hospital: Optional[str] = None,
+    filter_hospital: Optional[str]           = None,
+    filter_site: Optional[str]               = None,
+    filter_antibiotics: Optional[List[str]]  = None,
 ) -> pd.DataFrame:
     """Apply released flag + optional dimension filters + date window."""
     df = df_long[df_long["released"]].copy()
@@ -276,8 +246,14 @@ def _filter_released(
         df = df[df["ward"].str.lower() == filter_ward.strip().lower()]
     if filter_sample_type and filter_sample_type != "All":
         df = df[df["sample_type"].str.lower() == filter_sample_type.strip().lower()]
-    if filter_organism and filter_organism != "All":
-        df = df[df["organism"].str.lower() == filter_organism.strip().lower()]
+    if filter_site and filter_site != "All" and "site" in df.columns:
+        df = df[df["site"].str.lower() == filter_site.strip().lower()]
+    if filter_organisms:
+        wanted = {o.strip().lower() for o in filter_organisms}
+        df = df[df["organism"].str.lower().isin(wanted)]
+    if filter_antibiotics:
+        wanted = {a.strip().lower() for a in filter_antibiotics}
+        df = df[df["antibiotic"].str.lower().isin(wanted)]
 
     return df
 
@@ -308,9 +284,11 @@ def _compute_prior_access(
     aware_df: pd.DataFrame,
     filter_ward: Optional[str],
     filter_sample_type: Optional[str],
-    filter_organism: Optional[str],
+    filter_organisms: Optional[List[str]],
     lookback_days: int,
-    filter_hospital: Optional[str] = None,
+    filter_hospital: Optional[str]           = None,
+    filter_site: Optional[str]               = None,
+    filter_antibiotics: Optional[List[str]]  = None,
 ) -> float:
     """Compute Access% for the period immediately before the current window."""
     df = df_long[df_long["released"]].copy()
@@ -323,8 +301,14 @@ def _compute_prior_access(
         df = df[df["ward"].str.lower() == filter_ward.strip().lower()]
     if filter_sample_type and filter_sample_type != "All":
         df = df[df["sample_type"].str.lower() == filter_sample_type.strip().lower()]
-    if filter_organism and filter_organism != "All":
-        df = df[df["organism"].str.lower() == filter_organism.strip().lower()]
+    if filter_site and filter_site != "All" and "site" in df.columns:
+        df = df[df["site"].str.lower() == filter_site.strip().lower()]
+    if filter_organisms:
+        wanted = {o.strip().lower() for o in filter_organisms}
+        df = df[df["organism"].str.lower().isin(wanted)]
+    if filter_antibiotics:
+        wanted = {a.strip().lower() for a in filter_antibiotics}
+        df = df[df["antibiotic"].str.lower().isin(wanted)]
 
     max_date = df_long["episode_date"].max()
     window_end   = max_date - pd.Timedelta(days=lookback_days)

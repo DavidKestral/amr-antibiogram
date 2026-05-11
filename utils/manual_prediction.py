@@ -74,6 +74,7 @@ _MAN_SS_DEFAULTS: dict = {
     # V2: "man_prior_discordant" removed — requires live DB with unreleased rows
     "man_rec_data":         None,
     "man_form_values":      None,
+    "man_auto_filled":      False,   # set True when form is pre-filled from a pending sample
 }
 
 
@@ -117,14 +118,19 @@ def _build_feature_row(form_values: dict, provider: "DataProvider") -> pd.Series
     organism = form_values.get("organism", "")
     org_freq = provider.get_organism_frequency(organism) if organism else 0
 
+    ward_val     = form_values.get("ward",     "") or ""
+    hospital_val = form_values.get("hospital", "") or ""
+    if ward_val     == "All wards":     ward_val     = None
+    if hospital_val == "All hospitals": hospital_val = None
+
     return _canonical_build_feature_row(
         organism         = organism,
         sample_type      = form_values.get("sample_type", ""),
         antibiotic_lower = "",            # recommend() iterates per-antibiotic model
         episode_date     = pd.Timestamp.now(),
         cfg              = provider._cfg,
-        hospital_id      = form_values.get("hospital"),
-        ward             = form_values.get("ward") or None,
+        hospital_id      = hospital_val,
+        ward             = ward_val,
         age              = age,
         sex_binary       = float(sex_binary) if not np.isnan(sex_binary) else None,
         prior_R_90d      = int(form_values.get("prior_R_90d",      False)),
@@ -198,13 +204,31 @@ def _render_recommendation_output(rec_data: dict) -> None:
                     else "▼ Decreases resistance risk"
                 )
                 _col = "red" if _dir.startswith("▲") else "green"
-                # Map feature to clinical explanation (option A)
+                # Direction-aware clinical explanation
                 feature_map = {
-                    "Organism (resistance rate for this antibiotic)": "This organism is commonly susceptible to this antibiotic based on local laboratory results.",
-                    "Organism frequency in dataset": "This organism is commonly isolated locally, with well-characterised susceptibility patterns.",
-                    "Days since last culture": "No recent positive cultures, making an ongoing resistant infection less likely.",
+                    "Organism (resistance rate for this antibiotic)": {
+                        "decreases": "This organism has a low local resistance rate to this antibiotic — susceptibility is likely.",
+                        "increases": "This organism has a high local resistance rate to this antibiotic — resistance is likely.",
+                    },
+                    "Organism frequency in dataset": {
+                        "decreases": "This organism is uncommonly isolated locally — susceptibility patterns are less certain.",
+                        "increases": "This organism is commonly isolated locally with well-characterised resistance patterns.",
+                    },
+                    "Ward resistance rate (colonisation pressure)": {
+                        "decreases": "The ward resistance rate for this antibiotic is low — colonisation pressure is minimal.",
+                        "increases": "The ward resistance rate for this antibiotic is elevated — consider colonisation pressure.",
+                    },
+                    "Ward": {
+                        "decreases": "This ward has a relatively low burden of resistance for this antibiotic.",
+                        "increases": "This ward has a relatively high burden of resistance for this antibiotic.",
+                    },
+                    "Days since last culture": {
+                        "decreases": "No recent positive cultures — an ongoing resistant infection is less likely.",
+                        "increases": "A recent positive culture was recorded — ongoing resistant infection is possible.",
+                    },
                 }
-                explanation = feature_map.get(_sv["feature"], _sv["feature"])
+                _direction = "increases" if str(_sv.get("direction", "")).startswith("increases") else "decreases"
+                explanation = feature_map.get(_sv["feature"], {}).get(_direction, _sv["feature"])
                 st.markdown(
                     f"<font color='{_col}'>{_dir}</font>: {explanation}",
                     unsafe_allow_html=True,
@@ -389,11 +413,9 @@ def _render_episode_form(provider: "DataProvider") -> dict:
     _rc1, _rc2, _rc3, _rc4 = st.columns(4)
 
     with _rc1:
-        _st_idx = _sample_types.index(_st_ss) if _st_ss in _sample_types else 0
         selected_st = st.selectbox(
             "Sample Type *",
             options=_sample_types,
-            index=_st_idx,
             key="man_st_widget",
             help="Required to enable prediction.",
         )
@@ -409,11 +431,9 @@ def _render_episode_form(provider: "DataProvider") -> dict:
         _placeholder_label = (
             "Select sample type first" if not selected_st else "Select organism"
         )
-        _org_idx = _org_opts.index(_org_ss) if _org_ss in _org_opts else 0
         selected_org = st.selectbox(
             "Organism *",
             options=_org_opts,
-            index=_org_idx,
             format_func=lambda x: x if x else _placeholder_label,
             key="man_org_widget",
             help="Required to enable prediction.",
@@ -421,30 +441,28 @@ def _render_episode_form(provider: "DataProvider") -> dict:
         st.session_state["man_organism"] = selected_org
 
     with _rc3:
-        _hosp_opts_full = [""] + _hosp_opts
-        _hosp_idx = _hosp_opts_full.index(_hosp_ss) if _hosp_ss in _hosp_opts_full else 0
+        _ALL_HOSPITALS = "All hospitals"
+        _hosp_opts_full = [_ALL_HOSPITALS] + _hosp_opts
         selected_hospital = st.selectbox(
             "Hospital",
             options=_hosp_opts_full,
-            index=_hosp_idx,
-            format_func=lambda x: x if x else "— Select hospital —",
             key="man_hosp_widget",
             help=(
                 "Hospital is a frequency-encoded model feature that captures "
-                "site-level resistance patterns. Auto-populated when a patient "
-                "is selected; otherwise select manually."
+                "site-level resistance patterns. 'All hospitals' uses "
+                "population-level averages."
             ),
         )
         st.session_state["man_hospital"] = selected_hospital
 
     with _rc4:
-        _ward_idx = _ward_opts.index(_wa_ss) if _wa_ss in _ward_opts else 0
+        _ALL_WARDS = "All wards"
+        _ward_opts_full = [_ALL_WARDS] + _ward_opts
         selected_ward = st.selectbox(
             "Ward",
-            options=_ward_opts,
-            index=_ward_idx,
+            options=_ward_opts_full,
             key="man_ward_widget",
-            help="Required to enable prediction.",
+            help="'All wards' uses population-level resistance averages.",
         ) if _ward_opts else st.text_input(
             "Ward",
             value=_wa_ss,
@@ -481,15 +499,17 @@ def _render_episode_form(provider: "DataProvider") -> dict:
         st.session_state["man_prior_hosp"] = hosp_str
 
     with _oc3:
-        lis_ref = st.text_input(
-            "LIS Reference (M# or Episode)",
-            value=st.session_state.get("man_lis_ref", ""),
-            placeholder="e.g. M123456",
-            key="man_lis_ref_widget",
-            help="Tester reference only — used to match against actual LIS result. "
-                 "NOT passed to the model.",
-        )
-        st.session_state["man_lis_ref"] = lis_ref
+        # LIS Reference is a tester-only field — disabled: Test Mode
+        # lis_ref = st.text_input(
+        #     "LIS Reference (M# or Episode)",
+        #     value=st.session_state.get("man_lis_ref", ""),
+        #     placeholder="e.g. M123456",
+        #     key="man_lis_ref_widget",
+        #     help="Tester reference only — used to match against actual LIS result. "
+        #          "NOT passed to the model.",
+        # )
+        # st.session_state["man_lis_ref"] = lis_ref
+        lis_ref = ""
 
     # ---- Prior resistance toggles ----
     with st.expander("Prior Resistance History (optional — default: no prior resistance)"):
@@ -580,37 +600,48 @@ def render_manual_prediction(
     _init_session_state()
 
     # ----------------------------------------------------------------
-    # Amber Test Mode banner (non-blocking, informational only)
+    # Amber Test Mode banner — disabled
     # ----------------------------------------------------------------
-    st.markdown(
-        "<div style='"
-        "background-color: #FFF8E1;"
-        "border: 1px solid #FFD54F;"
-        "border-left: 4px solid #F9A825;"
-        "border-radius: 4px;"
-        "padding: 8px 12px;"
-        "margin-bottom: 12px;"
-        "font-size: 0.88em;"
-        "color: #795548;"
-        "'>"
-        "⚠️ <b>Test mode</b> — for proof of concept only. "
-        "Use <b>Quick Prediction</b> for clinical guidance."
-        "</div>",
-        unsafe_allow_html=True,
-    )
+    # st.markdown(
+    #     "<div style='"
+    #     "background-color: #FFF8E1;"
+    #     "border: 1px solid #FFD54F;"
+    #     "border-left: 4px solid #F9A825;"
+    #     "border-radius: 4px;"
+    #     "padding: 8px 12px;"
+    #     "margin-bottom: 12px;"
+    #     "font-size: 0.88em;"
+    #     "color: #795548;"
+    #     "'>"
+    #     "⚠️ <b>Test mode</b> — for proof of concept only. "
+    #     "Use <b>Quick Prediction</b> for clinical guidance."
+    #     "</div>",
+    #     unsafe_allow_html=True,
+    # )
 
     # ----------------------------------------------------------------
-    # Section 1 — Patient lookup (Fix 1: patient-level, no episode list)
+    # Section 1 — Patient lookup — disabled: Test Mode
     # ----------------------------------------------------------------
-    _render_patient_search(provider)
-    _render_patient_demographics()
+    # _render_patient_search(provider)
+    # _render_patient_demographics()
+    # st.divider()
 
-    st.divider()
+    if st.session_state.get("man_auto_filled"):
+        st.caption("ℹ️ Fields auto-filled from selected sample. You may edit them before running.")
 
     # ----------------------------------------------------------------
     # Section 2 — Episode details form
     # ----------------------------------------------------------------
     form_values = _render_episode_form(provider)
+
+    if (
+        form_values.get("hospital") == "All hospitals"
+        or form_values.get("ward") == "All wards"
+    ):
+        st.info(
+            "Ward/Hospital set to 'All': resistance rates will use "
+            "population-level averages."
+        )
 
     st.divider()
 
@@ -654,6 +685,7 @@ def render_manual_prediction(
                 )
                 st.session_state["man_rec_data"]    = rec_data
                 st.session_state["man_form_values"] = form_values
+                st.session_state["man_auto_filled"] = False
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Manual prediction failed")
                 st.error(f"Prediction failed: {exc}")

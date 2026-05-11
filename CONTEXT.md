@@ -658,3 +658,12 @@ Starting from the `clinicalml/amr-uti-stm` codebase in this workspace:
 Ask clarifying questions ONLY if something in this document is
 ambiguous. Do not ask questions already answered here.
 Do not begin coding until you confirm you have read the workspace files.
+
+---
+
+## Recently Applied Fixes (do not redo)
+
+- `data/antibiotic_aliases.csv`: removed erroneous `CN1,GENT` row (CN1 → Cephalexin)
+- `backend/recommendation.py`: prior-resistance hard-exclusion added (antibiotics with `prior_R_1y == 1` excluded, returned in `"prior_resistant_excluded"` key)
+- `utils/quick_prediction.py`: now passes `patient_id` and `episode_date` so actual patient history is used
+- UI exclusion banners added to `utils/quick_prediction.py` and `utils/manual_prediction.py`

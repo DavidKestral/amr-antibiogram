@@ -207,7 +207,7 @@ def _build_feature_row(
 # Output rendering
 # ---------------------------------------------------------------------------
 
-def _render_rec_block(rec_data: dict) -> None:
+def render_rec_block(rec_data: dict) -> None:
     """Render a single recommendation result block (same layout as Auto mode)."""
     if rec_data.get("warning"):
         st.warning(rec_data["warning"])
@@ -263,13 +263,31 @@ def _render_rec_block(rec_data: dict) -> None:
                     else "▼ Decreases resistance risk"
                 )
                 _col = "red" if _dir.startswith("▲") else "green"
-                # Map feature to clinical explanation (option A)
+                # Direction-aware clinical explanation
                 feature_map = {
-                    "Organism (resistance rate for this antibiotic)": "This organism is commonly susceptible to this antibiotic based on local laboratory results.",
-                    "Organism frequency in dataset": "This organism is commonly isolated locally, with well-characterised susceptibility patterns.",
-                    "Days since last culture": "No recent positive cultures, making an ongoing resistant infection less likely.",
+                    "Organism (resistance rate for this antibiotic)": {
+                        "decreases": "This organism has a low local resistance rate to this antibiotic — susceptibility is likely.",
+                        "increases": "This organism has a high local resistance rate to this antibiotic — resistance is likely.",
+                    },
+                    "Organism frequency in dataset": {
+                        "decreases": "This organism is uncommonly isolated locally — susceptibility patterns are less certain.",
+                        "increases": "This organism is commonly isolated locally with well-characterised resistance patterns.",
+                    },
+                    "Ward resistance rate (colonisation pressure)": {
+                        "decreases": "The ward resistance rate for this antibiotic is low — colonisation pressure is minimal.",
+                        "increases": "The ward resistance rate for this antibiotic is elevated — consider colonisation pressure.",
+                    },
+                    "Ward": {
+                        "decreases": "This ward has a relatively low burden of resistance for this antibiotic.",
+                        "increases": "This ward has a relatively high burden of resistance for this antibiotic.",
+                    },
+                    "Days since last culture": {
+                        "decreases": "No recent positive cultures — an ongoing resistant infection is less likely.",
+                        "increases": "A recent positive culture was recorded — ongoing resistant infection is possible.",
+                    },
                 }
-                explanation = feature_map.get(_sv["feature"], _sv["feature"])
+                _direction = "increases" if str(_sv.get("direction", "")).startswith("increases") else "decreases"
+                explanation = feature_map.get(_sv["feature"], {}).get(_direction, _sv["feature"])
                 st.markdown(
                     f"<font color='{_col}'>{_dir}</font>: {explanation}",
                     unsafe_allow_html=True,
@@ -286,7 +304,7 @@ def _render_results_grouped(results: list) -> None:
     single = len(results) == 1
     for sample_type_label, rec_data in results:
         with st.expander(f"📋 {sample_type_label}", expanded=single):
-            _render_rec_block(rec_data)
+            render_rec_block(rec_data)
 
     st.caption(
         "_For professional use only. This tool does not replace clinical judgment. "

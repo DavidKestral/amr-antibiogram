@@ -67,6 +67,7 @@ def load_and_prepare(cfg: Dict) -> pd.DataFrame:
     df_wide = _derive_columns(df_wide, cfg)
     df_long = _melt_and_clean(df_wide, cfg)
     df_long = _derive_result_flags(df_long)
+    df_long = _dedupe_alias_collisions(df_long)
     _log_summary(df_long)
     return df_long
 
@@ -123,11 +124,11 @@ def _parse_known_date_formats(series: pd.Series) -> pd.Series:
     """
     values = series.astype("string").str.strip()
 
-    parsed = pd.to_datetime(values, format="%d/%m/%Y", errors="coerce")
+    parsed = pd.to_datetime(values, format="%d/%m/%Y", dayfirst=True, errors="coerce")
     missing = parsed.isna()
     if missing.any():
         parsed.loc[missing] = pd.to_datetime(
-            values.loc[missing], format="%Y-%m-%d", errors="coerce"
+            values.loc[missing], format="%Y-%m-%d", dayfirst=True, errors="coerce"
         )
     return parsed
 
@@ -148,6 +149,19 @@ def _derive_columns(df: pd.DataFrame, cfg: Dict) -> pd.DataFrame:
     # -- parse dates (D/MM/YYYY, with ISO fallback)
     df["episode_date"] = _parse_known_date_formats(df["Date"])
     df["dob"]          = _parse_known_date_formats(df["DOB"])
+
+    # -- drop rows with implausible / unparseable episode_date.
+    # All valid data in this project is from 2021 onwards; anything earlier
+    # (or NaT) is a parsing artefact from ambiguous source date formats.
+    _valid_from = pd.Timestamp("2021-01-01")
+    _bad = df["episode_date"].isna() | (df["episode_date"] < _valid_from)
+    if _bad.sum() > 0:
+        import warnings
+        warnings.warn(
+            f"data_pipeline: dropping {_bad.sum()} rows with implausible or "
+            "unparseable dates (before 2021-01-01)."
+        )
+    df = df[~_bad].copy()
 
     # -- clamp DOB to a plausible range to avoid overflow on extreme/malformed values
     _dob_min = pd.Timestamp("1900-01-01")
@@ -282,6 +296,52 @@ def _derive_result_flags(df_long: pd.DataFrame) -> pd.DataFrame:
     # Binary label: S=0, R or I=1 (Non-Susceptible)
     df_long["label"] = (df_long["result_clean"] != "S").astype(int)
 
+    return df_long
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Dedupe alias collisions
+# ---------------------------------------------------------------------------
+
+def _dedupe_alias_collisions(df_long: pd.DataFrame) -> pd.DataFrame:
+    """Collapse rows where multiple raw antibiotic codes alias to the same
+    canonical antibiotic for the same isolate.
+
+    Priority for the surviving row:
+      1. released > unreleased
+      2. R > I > S (most clinically conservative — never hide resistance)
+
+    Dedup key: ``["samp_seq", "antibiotic"]``. Rows with NaN samp_seq are
+    not deduped (we can't be sure they belong to the same isolate).
+    """
+    if df_long.empty or "samp_seq" not in df_long.columns:
+        return df_long
+
+    n_before = len(df_long)
+    _priority = {"R": 0, "I": 1, "S": 2}
+    df_long = df_long.assign(
+        _result_priority=df_long["result_clean"].map(_priority).fillna(99).astype(int),
+    )
+    df_long = df_long.sort_values(
+        ["released", "_result_priority"],
+        ascending=[False, True],
+        kind="mergesort",   # stable, so ties keep original order
+    )
+
+    mask_known   = df_long["samp_seq"].notna()
+    known_part   = df_long[mask_known].drop_duplicates(
+        subset=["samp_seq", "antibiotic"], keep="first"
+    )
+    unknown_part = df_long[~mask_known]
+    df_long = pd.concat([known_part, unknown_part], ignore_index=True)
+    df_long = df_long.drop(columns=["_result_priority"])
+
+    n_after = len(df_long)
+    if n_after < n_before:
+        logger.info(
+            f"Alias deduplication removed {n_before - n_after:,} duplicate rows "
+            f"({n_before:,} → {n_after:,})"
+        )
     return df_long
 
 

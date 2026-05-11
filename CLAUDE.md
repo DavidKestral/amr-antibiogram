@@ -4,7 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a **commercial Clinical Decision Support (CDS) product** for antimicrobial stewardship (AMS) in Australian hospital microbiology labs. It predicts antibiotic susceptibility for microbiology samples using ML, built on peer-reviewed research methodology. It is positioned as CDS (not diagnostic) for TGA compliance.
+This is a **commercial Clinical Decision Support (CDS) product** for antimicrobial stewardship (AMS) in Australian hospital microbiology labs. It predicts antibiotic susceptibility for microbiology samples using ML, built on peer-reviewed research methodology.
+
+> **Note on `README.md`:** The top-level `README.md` is the original MIT research-paper README (2020 replication code for the AMR-UTI dataset at clinicalml.org/data/amr-dataset). Its setup instructions (Physionet data, `Rscript`, `run_all.sh`) do **not** apply to this product — use the commands in this file instead.
+
+## Related documentation
+- **`CONTEXT.md`** — Full product/clinical context, schema notes, and the original build brief. Authoritative for *why* behind the design.
+- **`FUNCTIONAL_DOCUMENTATION.md`** — What the deployed dashboard does, per tab, strictly from source. Authoritative for *current behaviour*.
+- **`DASHBOARD_RESTRUCTURE_PROMPT.md`** — Spec for the 3-tab dashboard layout (Data Explorer / General Guidance / Personalised Guidance). The restructure is complete; this file is kept for reference.
+
+**Key dependencies:** pandas, xgboost, catboost, lightgbm, scikit-learn, shap, optuna, streamlit, plotly, pyarrow (see `requirements.txt` for versions)
+
+**What's NOT in git:** Trained model bundles (`models/trained/*.pkl`), feature parquets (`models/features/*.parquet`), and large data files (`microsens_enriched.csv`, `epe.Csv`, `sampseq*.csv`) are all gitignored. You must run `train_models.py` after cloning to generate models.
 
 ## Commands
 
@@ -86,6 +97,8 @@ Models are trained individually per `(sample_type, antibiotic)` pair with ≥100
 - Fitted encoders: `OrganismTargetEncoder`, `WardFrequencyEncoder`, `WardResistanceRateEncoder`
 - Metadata: `feature_names`, `val_auc`, `val_brier`, `threshold`, `n_train`
 
+Sparse models (<200 training rows) get walk-forward CV diagnostics (`sparse_threshold` in `config.yaml`).
+
 ### Feature Engineering (`backend/feature_engineering.py`)
 All features are computed using only strictly prior episodes (temporal integrity). Key features:
 - `prior_{abx}_R_90d` / `prior_{abx}_R_1y` — binary prior resistance flags per antibiotic
@@ -124,16 +137,45 @@ All tunable parameters live here:
 - `features.lookback_short_days` (90), `lookback_long_days` (365)
 - Feature flags: `app_features.aura_export`, `aware_kpi_dashboard`, `naps_export`, `aged_care_mode`
 
-### Dashboard (`dashboard.py`)
-Streamlit app with 6 components:
-1. Patient search and selector
-2. Episodes table
-3. Previous tests table
-4. ML recommendation panel (with SHAP)
-5. Epidemiology summary / local antibiogram
-6. De-escalation opportunities
+### Three Prediction Modes (important for Issue A)
+The dashboard has three distinct prediction paths with **different data flows**:
 
-Utility tabs are loaded from `utils/`: `manual_prediction.py`, `quick_prediction.py`, `antibiogram_explorer.py`, `aura_export.py`, `naps_export.py`, `aware_kpi.py`, `tester_notes.py`. Each uses Streamlit session state with a unique prefix (`man_*`, `qp_*`, etc.) to avoid key conflicts.
+1. **Auto Mode** (Pending Samples tab → `mock.py::get_ml_prediction()`): Uses full patient history; episode date from pending sample or today; ward from most-recent episode.
+2. **Quick Prediction** (`quick_prediction.py` → `mock.py::get_ml_prediction_from_features()`): Optional patient selection (all zeros if none); episode date always today; can run across all sample types at once. Session prefix: `qp_*`.
+3. **Manual Input / Test Mode** (`manual_prediction.py`): Form-based feature entry with toggles; all prior-resistance features default to False. Amber "Test Mode" banner. Session prefix: `man_*`.
+
+Different ward/hospital/episode_date/organism casing between modes is the root cause of Issue A.
+
+### Dashboard (`dashboard.py`)
+Streamlit app organised as three top-level tabs:
+
+1. **Data Explorer** (`tab_data`) — Antibiogram Explorer (filters, resistance summary table, bar chart) with a compact "Export table as PDF" button rendered inline below the table (not a standalone section). Below the antibiogram: three sub-tabs in this order: **Stewardship KPIs**, **WHO AWaRe Reference**, **AURA Surveillance Export**.
+2. **General Antibiotic Guidance** (`tab_general`) — Organism-optional form (Organism · Sample Type · Site · Hospital · Age · Gender · Ward). When organism is specified: per-sample-type recommendation blocks with SHAP. When organism is blank: a top-5 organisms × top-10 antibiotics susceptibility grid filtered by demographics. Session prefix `gen_*`.
+3. **Personalised Antibiotic Guidance** (`tab_personal`) — Two-column patient view. `col_left`: universal search bar, Patient Information card, Episodes, Pending Samples, Microbiology Results. `col_right`: Antibiotic Guidance panel with Auto / Quick Prediction / Manual sub-modes; Auto mode renders an inline Local Resistance Rates table below the recommendations.
+
+The De-escalation Opportunities + NAPS Export block is commented out under `# --- DE-ESCALATION TAB COMMENTED OUT ---` (kept for future re-enablement).
+
+**Stewardship KPIs sub-tab behaviour:** KPIs respect the active Antibiogram Explorer filter state (`ae_*` session keys) for sample type and date range. Hospital and Ward are controlled by **standalone selectboxes** within the KPI block (`kpi_hospital_filter`, `kpi_ward_filter`) — they default to "All" and are independent of the Antibiogram Explorer. There is **no** organism multiselect in the KPI block; organism filtering is disabled (`filter_organisms = None` always).
+
+**WHO AWaRe Reference sub-tab:** Loads `data/WHO AWaRe classification.csv` (270+ rows) and renders a filterable, colour-coded table. Filter widgets use `wr_*` session state keys (`wr_antibiotic`, `wr_class`, `wr_atc`, `wr_category`). Category cells are colour-coded: green (Access), amber (Watch), red (Reserve).
+
+Utility tabs loaded from `utils/`: `manual_prediction.py`, `quick_prediction.py`, `antibiogram_explorer.py`, `aura_export.py`, `naps_export.py`, `aware_kpi.py`, `tester_notes.py`. Each uses Streamlit session state with a unique prefix (`man_*`, `qp_*`, `ae_*`, `au_*`, `ne_*`, `aw_*`, `tn_*`, `gen_*`, `c4_*`) to avoid key conflicts.
+
+### Dashboard Development Conventions
+
+When editing `dashboard.py`, follow these rules:
+
+1. **Read `dashboard.py` in full before making any edits.** The file is large; do not assume the structure from the prompt alone.
+2. **Make changes incrementally.** Move or rewrite one section at a time (e.g. one tab at a time), verify the structure is intact, then proceed to the next section. Do not rewrite the entire file in one pass.
+3. **Key shared functions to preserve and not rename or duplicate:**
+   - `render_rec_block(rec_data)` in `utils/quick_prediction.py` — renders AWaRe badges, progress bars, SHAP expanders, and exclusion banners for a single recommendation result. Imported by `dashboard.py` for Quick Prediction, Manual, and General Guidance tabs.
+   - `_apply_prefill()`, `_reset_on_patient_change()`, `get_provider()` in `dashboard.py` — session-state helpers and the cached DataProvider; must remain at module top-level.
+   - General Guidance helpers prefixed `_gen_*` in `dashboard.py` (filter, top-N, raw-rate compute, AWaRe-threshold ranker, grid build/style, alerts, organism summaries, raw-rec renderer, filtered epi table) — reused across both branches of `tab_general`. After the raw-data refactor (May 2026) `tab_general` no longer calls ML inference; ML stays in `tab_personal`.
+4. **Epidemiology table rendering** — rendered in two places: inline in `tab_personal`'s Auto mode (search for `Local Resistance Rates` in `dashboard.py`, consumes `provider.get_epidemiology_summary(...)`), and via `_gen_render_filtered_epi_table` in `tab_general` (consumes the in-memory `_rates` DataFrame produced by `_gen_compute_abx_rates`, derived directly from the user-filtered `_df_long` slice).
+5. **`build_feature_row()` signature** — inspect `backend/feature_engineering.py` for the current signature before calling it. Do not guess parameter names or order.
+6. **Session state key audit** — before adding any new `key=` widget argument, grep `dashboard.py` and all `utils/` files for existing keys to avoid collisions. Existing prefixes: `man_*`, `qp_*`, `ae_*`, `au_*`, `ne_*`, `aw_*`, `tn_*`, `gen_*`, `c4_*`. Named KPI keys: `kpi_hospital_filter`, `kpi_ward_filter`. Named WHO AWaRe Reference keys: `wr_antibiotic`, `wr_class`, `wr_atc`, `wr_category`.
+8. **SHAP reason code labels** — the `feature_map` dict used in `utils/quick_prediction.py`, `utils/manual_prediction.py`, and `dashboard.py` is **direction-aware**: it uses `_sv["direction"]` (starts with `"increases"` or `"decreases"`) to produce a clinically specific label for each feature. When adding new features, add both direction variants to the map. The `ward_resist_encoded` feature additionally appends the ward name and resistance rate percentage — preserve that branch when editing.
+7. **Deprecated arg**: use `width="stretch"` (not `use_container_width=True`) for new `st.dataframe` calls in `tab_personal`. Older Tab 1 calls still use `use_container_width=True`; convert opportunistically.
 
 ## Known Active Issues
 
@@ -143,17 +185,17 @@ Auto mode (Pending Samples tab) and Manual Input tab produce different results f
 ### Issue B: Flucloxacillin recommended for PRMI+Urine with zero training rows
 `OrganismTargetEncoder` uses global mean for unseen organism+antibiotic combos, producing unreliable predictions. The `min_organism_antibiotic_results: 10` guardrail in `config.yaml` is intended to address this in `backend/recommendation.py` — verify it is enforced there.
 
-## Recently Applied Fixes (do not redo)
-- `data/antibiotic_aliases.csv`: removed erroneous `CN1,GENT` row (CN1 → Cephalexin)
-- `backend/recommendation.py`: prior-resistance hard-exclusion added (antibiotics with `prior_R_1y == 1` excluded, returned in `"prior_resistant_excluded"` key)
-- `utils/quick_prediction.py`: now passes `patient_id` and `episode_date` so actual patient history is used
-- UI exclusion banners added to `utils/quick_prediction.py` and `utils/manual_prediction.py`
+## Code Comment Convention
+The codebase uses numbered change markers (e.g. `# Change #9`) in comments to cross-reference features across files — grep for `# Change #` to find them.
 
 ## Data Notes
 - Raw data: `data/Microsens_all.Csv` (raw LIS export), `data/microsens_enriched.csv` (processed)
 - Organism codes resolved via `data/organism_lookup.csv`; antibiotic deduplication via `data/antibiotic_aliases.csv`
-- AWaRe mapping: `data/aware_mapping.csv` (WHO AWaRe 2023)
+- **Site-to-sample-type mapping:** `data/site_to_sample_type.csv` (136 rows) maps raw LIS site codes (including typos/truncations) to canonical sample types. Critical for the data pipeline.
+- AWaRe mapping: `data/aware_mapping.csv` (WHO AWaRe 2023, used by the recommendation engine and training pipeline); drug classes: `data/drug_class_mapping.csv`
+- **WHO AWaRe Reference table:** `data/WHO AWaRe classification.csv` (270+ rows, used by the WHO AWaRe Reference sub-tab in the dashboard for display/filtering only — not used in model training or recommendation logic)
 - Trained models: `models/trained/{sample_type}__{antibiotic}.pkl`; archives in `models/trained/archive/`
 - Feature tables: `models/features/{train,val,test}_features.parquet`
-- Test log: `test_log.csv` (recorded from Manual Input tab)
-- `data_spec/` contains the canonical data specification, SQL views, and template CSVs for LIS integration
+- Test log: `test_log.csv` (recorded from Manual Input tab via `utils/tester_notes.py`)
+- `data_spec/` contains the canonical data specification, c-treeACE SQL views (`vt_ant`, `vt_org`, `vt_orgrq`, `vt_orgat`, `vt_orgrs`, `vt_audit`), and template CSVs for LIS integration
+- `analysis_utils/` contains legacy research analysis code (IDSA baselines, calibration, policy analysis) — references deleted `models/indirect/` infrastructure
