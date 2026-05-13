@@ -1,33 +1,48 @@
 # CONTEXT.md
-# AMR Clinical Decision Support — Full Project Context
-# Last updated: March 2026 (schema confirmed from Microsens_all.Csv export + vt_ant/vt_org/vt_orgrq/vt_orgat/vt_orgrs/vt_audit SQL schemas)
+# AMR Lab Decision-Support Tool — Full Project Context
+# Last updated: May 2026 (schema confirmed from Microsens_all.Csv export + vt_ant/vt_org/vt_orgrq/vt_orgat/vt_orgrs/vt_audit SQL schemas)
 
 ---
 
 ## 1. Project Purpose
 
 You are helping adapt and extend the open-source research project
-`clinicalml/amr-uti-stm` (GitHub) into a **commercial Clinical Decision
-Support (CDS) product** for hospital microbiology labs in Melbourne,
-Australia.
+`clinicalml/amr-uti-stm` (GitHub) into a **commercial antimicrobial
+stewardship (AMS) decision-support tool** for hospital microbiology labs
+in Melbourne, Australia.
 
-This is NOT a research project. It is a commercial product to be sold
-to hospitals as a SaaS module. It must be:
+This is NOT a research project and NOT a Clinical Decision Support (CDS)
+device — it is a **laboratory reference tool** for lab scientists and
+microbiologists. It does not make clinical prescribing decisions and is
+not subject to FDA/TGA medical device regulatory compliance.
+
+It is a commercial product to be sold to hospitals as a SaaS module.
+It must be:
 - Clinically defensible (peer-reviewed methodology)
-- Explainable (SHAP values shown to clinicians)
-- TGA-compliant (positioned as Clinical Decision Support, NOT diagnostic)
-- Aligned with Australian hospital workflows (NSQHS Standard 3)
+- Explainable (traceable to raw cohort counts, not black-box ML)
+- Aligned with Australian hospital microbiology workflows (NSQHS Standard 3)
+- Operated by laboratory scientists/microbiologists, not prescribing clinicians
 
 ---
 
 ## 2. What the Original Repo Does (Starting Point)
 
-- Predicts antibiotic susceptibility for **uncomplicated UTIs only**
+- Predicts antibiotic susceptibility for **uncomplicated UTIs only** (the original scope)
 - Uses XGBoost, one model per antibiotic
 - Features: patient demographics (age, sex), care setting
   (inpatient/outpatient), prior culture resistance results
 - Labels: binary Susceptible (S) vs Non-Susceptible (R/I)
 - Static, hardcoded antibiotic list limited to UTI-relevant drugs
+
+> **This tool extends the original scope** to cover **all infection types
+> and sample types** present in the LIS data (urine, blood, wound,
+> respiratory, swabs, and others), across all organisms and antibiotics
+> tested — not UTI only.
+
+> **This tool extends the original scope** to cover **all infection types
+> and sample types** present in the LIS data (urine, blood, wound,
+> respiratory, swabs, and others), across all organisms and antibiotics
+> tested, not UTI only.
 
 ---
 
@@ -531,16 +546,22 @@ This is MANDATORY for clinical trust and TGA compliance.
 
 ---
 
-## 11. Regulatory Constraints
+## 11. Regulatory Position
 
-This is Clinical Decision Support Software (CDSS), NOT a diagnostic.
+This is a **laboratory decision-support tool**, NOT a Clinical Decision
+Support (CDS) device and NOT a diagnostic. It is operated by laboratory
+scientists/microbiologists, not prescribing clinicians.
+
+- Not subject to FDA/TGA medical device regulatory compliance
 - All outputs must display (always visible, non-dismissable):
   "For professional use only. This tool does not replace clinical
-   judgment. Results are predictive only and must be reviewed by
-   a qualified clinician."
-- Never claim to "diagnose" resistance. Always "predict probability."
-- Must remain within TGA CDSS exemption criteria:
-  the professional can review the basis of any recommendation.
+   judgment. Results are based on statistical cohort analysis and
+   must be reviewed by a qualified clinician before prescribing."
+- Never claim to "diagnose" resistance. Outputs are population-level
+  susceptibility rates (%S) traceable to raw cohort counts — not
+  patient-level diagnoses.
+- The professional (lab scientist/microbiologist) can review and
+  verify the basis of any recommendation before communicating it.
 
 ---
 

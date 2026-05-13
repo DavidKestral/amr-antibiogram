@@ -4,7 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a **commercial Clinical Decision Support (CDS) product** for antimicrobial stewardship (AMS) in Australian hospital microbiology labs. It predicts antibiotic susceptibility for microbiology samples using ML, built on peer-reviewed research methodology.
+This is a **commercial antimicrobial stewardship (AMS) decision-support tool** for Australian hospital microbiology labs. It provides statistical susceptibility guidance for any pending microbiology sample (urine, blood, wound, respiratory, and other sample types) to assist laboratory scientists and microbiologists in their workflow. It is **not** a Clinical Decision Support (CDS) device and does not make clinical prescribing decisions — it is a laboratory reference tool built on peer-reviewed research methodology, not subject to FDA/TGA medical device regulatory compliance.
+
+> **Branch note:** The ML-based Personalised Guidance is preserved on the `master` branch (tag `ml-personalised-guidance-backup`). The current branch (`feature/statistical-personal-guidance`) replaces ML with a two-layer statistical engine (`backend/cohort_recommendation.py`).
 
 > **Note on `README.md`:** The top-level `README.md` is the original MIT research-paper README (2020 replication code for the AMR-UTI dataset at clinicalml.org/data/amr-dataset). Its setup instructions (Physionet data, `Rscript`, `run_all.sh`) do **not** apply to this product — use the commands in this file instead.
 
@@ -76,13 +78,13 @@ There is no automated test suite. Validation is done manually via the Streamlit 
 ### High-Level Data Flow
 ```
 Raw CSV (data/Microsens_all.Csv)
-    → data_pipeline.py (load, melt, normalize)
+    → data_pipeline.py (load, melt, normalize, ward/hospital casing normalisation)
     → feature_engineering.py (compute 20+ features per patient history)
-    → model_training.py (train per-(sample_type, antibiotic) classifiers)
-    → models/trained/*.pkl (model bundles)
-    → recommendation.py (AWaRe ranking + threshold logic)
+    → cohort_recommendation.py (two-layer statistical engine — patient history + stratified cohort %S)
     → dashboard.py (Streamlit UI)
 ```
+
+> **ML pipeline (preserved on master branch):** `feature_engineering.py → model_training.py → models/trained/*.pkl → recommendation.py → dashboard.py`
 
 ### DataProvider Abstraction (`backend/data_providers/`)
 The dashboard accesses all data through a swappable `DataProvider` interface:
@@ -91,7 +93,26 @@ The dashboard accesses all data through a swappable `DataProvider` interface:
 
 Key methods: `get_patient_list()`, `get_episodes()`, `get_ml_prediction()`, `get_ml_prediction_from_features()`, `get_epidemiology_summary()`, `get_deescalation_opportunities()`
 
-### Per-Model Architecture
+### Cohort Recommendation Engine (`backend/cohort_recommendation.py`)
+The current Personalised Guidance engine — replaces per-model ML inference with a two-layer non-ML pipeline:
+
+**Layer 1 — Patient-history rule:** Surfaces the patient's prior documented resistance per antibiotic. Antibiotics where `prior_R_1y == 1` are hard-excluded from recommendations.
+
+**Layer 2 — Stratified cohort antibiogram ("patients like this"):** Filters `_df_long` by `{organism, sample_type, hospital, ward, sex, age_group}` and computes `%S` per antibiotic on released results only. When the strict cell has `n_tested < cohort_min_cell_n` (default 30), hierarchical fallback fires: drop ward → drop age → drop sex → drop hospital. The base level is `{organism, sample_type}`; if still below `cohort_min_after_broaden` (default 10), the antibiotic is suppressed entirely.
+
+**Critical invariant:** The organism filter is **never dropped** during fallback. Susceptibility rates from mixed organisms are clinically meaningless.
+
+**Lookback anchor:** Controlled by `recommendation.cohort_lookback_anchor` in `config.yaml`:
+- `"data"` — anchor to `max(episode_date)` in `_df_long` (for PoC / static CSV testing)
+- `"today"` — anchor to current date (for production / live LIS feed)
+
+Both General Guidance and Personalised Guidance use the same anchor to ensure identical N values for matching filters.
+
+Entry point: `recommend_personalised()`. Returns a dict shaped like the legacy ML `rec_data` so the UI layer stays compact.
+
+UI rendering: `utils/personalised_guidance.py` — session prefix `c4_*`.
+
+### Per-Model Architecture (ML — master branch only)
 Models are trained individually per `(sample_type, antibiotic)` pair with ≥100 released results. Each saved bundle (`models/trained/{sample_type}__{antibiotic}.pkl`) contains:
 - The fitted classifier (XGBoost/CatBoost/Ensemble)
 - Fitted encoders: `OrganismTargetEncoder`, `WardFrequencyEncoder`, `WardResistanceRateEncoder`
@@ -117,7 +138,7 @@ Four encoder classes (all fit/transform/fit_transform compatible, pickle-safe):
 
 When `OrganismTargetEncoder.fallback_keys_used` is non-empty after prediction, the model is using global-mean estimates for that organism+antibiotic pair — this is the root cause of Issue B.
 
-### Recommendation Engine (`backend/recommendation.py`)
+### Recommendation Engine (`backend/recommendation.py`) (ML — master branch only)
 1. Runs `predict_with_shap()` for each antibiotic with a trained model
 2. Applies per-antibiotic thresholds (default 0.90, floor 0.70, step 0.05)
 3. Carbapenems, Colistin, Linezolid, Daptomycin, Tigecycline all use 0.95
@@ -133,12 +154,14 @@ For production monitoring, use `emit_event(event, payload)` to emit JSONL-struct
 All tunable parameters live here:
 - Data paths, model type, split cutoffs (`cutoff_val: 2025-01-01`, `cutoff_test: 2025-07-01`)
 - `recommendation.default_threshold`, `floor_threshold`, `per_antibiotic_overrides`
+- `recommendation.cohort_lookback_months` (24), `cohort_lookback_anchor` (`"data"` or `"today"`)
+- `recommendation.cohort_min_cell_n` (30), `cohort_min_after_broaden` (10), `cohort_recommend_pct` (80.0), `cohort_caution_pct` (50.0)
 - `model.min_results_per_antibiotic` (100), `organism_min_frequency` (50)
 - `features.lookback_short_days` (90), `lookback_long_days` (365)
 - Feature flags: `app_features.aura_export`, `aware_kpi_dashboard`, `naps_export`, `aged_care_mode`
 
-### Three Prediction Modes (important for Issue A)
-The dashboard has three distinct prediction paths with **different data flows**:
+### Three Prediction Modes (important for Issue A — ML branch only)
+The dashboard has three distinct ML prediction paths with **different data flows** (on the `master` branch):
 
 1. **Auto Mode** (Pending Samples tab → `mock.py::get_ml_prediction()`): Uses full patient history; episode date from pending sample or today; ward from most-recent episode.
 2. **Quick Prediction** (`quick_prediction.py` → `mock.py::get_ml_prediction_from_features()`): Optional patient selection (all zeros if none); episode date always today; can run across all sample types at once. Session prefix: `qp_*`.
@@ -151,7 +174,7 @@ Streamlit app organised as three top-level tabs:
 
 1. **Data Explorer** (`tab_data`) — Antibiogram Explorer (filters, resistance summary table, bar chart) with a compact "Export table as PDF" button rendered inline below the table (not a standalone section). Below the antibiogram: three sub-tabs in this order: **Stewardship KPIs**, **WHO AWaRe Reference**, **AURA Surveillance Export**.
 2. **General Antibiotic Guidance** (`tab_general`) — Organism-optional form (Organism · Sample Type · Site · Hospital · Age · Gender · Ward). When organism is specified: per-sample-type recommendation blocks with SHAP. When organism is blank: a top-5 organisms × top-10 antibiotics susceptibility grid filtered by demographics. Session prefix `gen_*`.
-3. **Personalised Antibiotic Guidance** (`tab_personal`) — Two-column patient view. `col_left`: universal search bar, Patient Information card, Episodes, Pending Samples, Microbiology Results. `col_right`: Antibiotic Guidance panel with Auto / Quick Prediction / Manual sub-modes; Auto mode renders an inline Local Resistance Rates table below the recommendations.
+3. **Personalised Antibiotic Guidance** (`tab_personal`) — Two-column patient view. `col_left`: universal search bar, Patient Information card, Episodes, Pending Samples, Microbiology Results. `col_right`: Antibiotic Guidance panel with Episode Details form (auto-prefilled from selected sample), Hospital/Ward selectboxes with "All" options. Uses `backend/cohort_recommendation.py` for statistical recommendations (no ML). Session prefix `c4_*`.
 
 The De-escalation Opportunities + NAPS Export block is commented out under `# --- DE-ESCALATION TAB COMMENTED OUT ---` (kept for future re-enablement).
 
@@ -159,7 +182,9 @@ The De-escalation Opportunities + NAPS Export block is commented out under `# --
 
 **WHO AWaRe Reference sub-tab:** Loads `data/WHO AWaRe classification.csv` (270+ rows) and renders a filterable, colour-coded table. Filter widgets use `wr_*` session state keys (`wr_antibiotic`, `wr_class`, `wr_atc`, `wr_category`). Category cells are colour-coded: green (Access), amber (Watch), red (Reserve).
 
-Utility tabs loaded from `utils/`: `manual_prediction.py`, `quick_prediction.py`, `antibiogram_explorer.py`, `aura_export.py`, `naps_export.py`, `aware_kpi.py`, `tester_notes.py`. Each uses Streamlit session state with a unique prefix (`man_*`, `qp_*`, `ae_*`, `au_*`, `ne_*`, `aw_*`, `tn_*`, `gen_*`, `c4_*`) to avoid key conflicts.
+Utility tabs loaded from `utils/`: `personalised_guidance.py`, `antibiogram_explorer.py`, `aura_export.py`, `naps_export.py`, `aware_kpi.py`, `tester_notes.py`. Each uses Streamlit session state with a unique prefix (`c4_*`, `ae_*`, `au_*`, `ne_*`, `aw_*`, `tn_*`, `gen_*`) to avoid key conflicts.
+
+> **Legacy ML utils (master branch only):** `manual_prediction.py`, `quick_prediction.py` — session prefixes `man_*`, `qp_*`.
 
 ### Dashboard Development Conventions
 
@@ -173,17 +198,28 @@ When editing `dashboard.py`, follow these rules:
    - General Guidance helpers prefixed `_gen_*` in `dashboard.py` (filter, top-N, raw-rate compute, AWaRe-threshold ranker, grid build/style, alerts, organism summaries, raw-rec renderer, filtered epi table) — reused across both branches of `tab_general`. After the raw-data refactor (May 2026) `tab_general` no longer calls ML inference; ML stays in `tab_personal`.
 4. **Epidemiology table rendering** — rendered in two places: inline in `tab_personal`'s Auto mode (search for `Local Resistance Rates` in `dashboard.py`, consumes `provider.get_epidemiology_summary(...)`), and via `_gen_render_filtered_epi_table` in `tab_general` (consumes the in-memory `_rates` DataFrame produced by `_gen_compute_abx_rates`, derived directly from the user-filtered `_df_long` slice).
 5. **`build_feature_row()` signature** — inspect `backend/feature_engineering.py` for the current signature before calling it. Do not guess parameter names or order.
-6. **Session state key audit** — before adding any new `key=` widget argument, grep `dashboard.py` and all `utils/` files for existing keys to avoid collisions. Existing prefixes: `man_*`, `qp_*`, `ae_*`, `au_*`, `ne_*`, `aw_*`, `tn_*`, `gen_*`, `c4_*`. Named KPI keys: `kpi_hospital_filter`, `kpi_ward_filter`. Named WHO AWaRe Reference keys: `wr_antibiotic`, `wr_class`, `wr_atc`, `wr_category`.
+6. **Session state key audit** — before adding any new `key=` widget argument, grep `dashboard.py` and all `utils/` files for existing keys to avoid collisions. Existing prefixes: `ae_*`, `au_*`, `ne_*`, `aw_*`, `tn_*`, `gen_*`, `c4_*`. Legacy ML prefixes (master branch): `man_*`, `qp_*`. Named KPI keys: `kpi_hospital_filter`, `kpi_ward_filter`. Named WHO AWaRe Reference keys: `wr_antibiotic`, `wr_class`, `wr_atc`, `wr_category`.
 8. **SHAP reason code labels** — the `feature_map` dict used in `utils/quick_prediction.py`, `utils/manual_prediction.py`, and `dashboard.py` is **direction-aware**: it uses `_sv["direction"]` (starts with `"increases"` or `"decreases"`) to produce a clinically specific label for each feature. When adding new features, add both direction variants to the map. The `ward_resist_encoded` feature additionally appends the ward name and resistance rate percentage — preserve that branch when editing.
 7. **Deprecated arg**: use `width="stretch"` (not `use_container_width=True`) for new `st.dataframe` calls in `tab_personal`. Older Tab 1 calls still use `use_container_width=True`; convert opportunistically.
 
+## Ward & Hospital Casing Normalisation
+Ward and hospital columns are normalised to `.str.strip().str.upper()` at the data source (`MockDataProvider.__init__()`) so all downstream consumers (General Guidance, Personalised Guidance, Antibiogram Explorer, KPIs) operate on consistent uppercase values. Raw data contains mixed casing (e.g. `GPR`, `Gpr`, `gPR`, `gpr` for the same physical ward). Filter values from UI selectboxes are also normalised before comparison.
+
+## Released Filter Convention
+All susceptibility rate calculations (`_gen_compute_abx_rates`, `_gen_filter_df_long`, `cohort_recommendation.py`) filter on `released == True` to exclude unreleased/pending results. This is enforced upstream in `_gen_filter_df_long()` for General Guidance and in `cohort_recommendation.py` for Personalised Guidance.
+
+## Pending Samples (Mock vs Production)
+The `MockDataProvider._build_pending_samples()` labels the newest 10% of `samp_seq` records as "pending" — a demo workaround because the CSV contains only fully released data. In production (`LiveDataProvider`), a sample is pending **if and only if** it has no released results. The `pending_sample_window_days` config value is dead code and can be removed.
+
 ## Known Active Issues
 
-### Issue A: Auto vs Manual mode give different recommendations
+### Issue A: Auto vs Manual mode give different recommendations (ML branch only)
 Auto mode (Pending Samples tab) and Manual Input tab produce different results for the same patient/organism. Root causes: different `ward_val`, `hospital_val`, `episode_date`, or organism string casing. Feature rows must be identical for same inputs. Files: `backend/data_providers/mock.py`, `utils/manual_prediction.py`, `utils/quick_prediction.py`, `backend/feature_engineering.py`.
 
-### Issue B: Flucloxacillin recommended for PRMI+Urine with zero training rows
+### Issue B: Flucloxacillin recommended for PRMI+Urine with zero training rows (ML branch only)
 `OrganismTargetEncoder` uses global mean for unseen organism+antibiotic combos, producing unreliable predictions. The `min_organism_antibiotic_results: 10` guardrail in `config.yaml` is intended to address this in `backend/recommendation.py` — verify it is enforced there.
+
+> **Note:** Issues A and B apply only to the ML inference path on the `master` branch. The statistical branch (`feature/statistical-personal-guidance`) avoids these issues by using raw cohort counts instead of trained encoders.
 
 ## Code Comment Convention
 The codebase uses numbered change markers (e.g. `# Change #9`) in comments to cross-reference features across files — grep for `# Change #` to find them.

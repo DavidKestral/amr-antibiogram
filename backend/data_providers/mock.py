@@ -50,6 +50,16 @@ class MockDataProvider(DataProvider):
         logger.info("MockDataProvider: loading and preparing data ...")
         self._df_long = load_and_prepare(cfg)
 
+        # Normalise ward/hospital casing at the data source so every downstream
+        # consumer (General Guidance, Personalised Guidance, Antibiogram Explorer,
+        # Stewardship KPIs) sees a single canonical casing per physical location.
+        # Hospital is already normalised once inside data_pipeline._derive_columns
+        # but is repeated here defensively and to document the contract — both
+        # operations are idempotent.
+        # See CHANGE_REQUEST_general_guidance_released_and_casing.md Task 2.
+        self._df_long["ward"]     = self._df_long["ward"].str.strip().str.upper()
+        self._df_long["hospital"] = self._df_long["hospital"].str.strip().str.upper()
+
         # AWaRe mapping (for recommendation engine)
         self._aware_df = pd.read_csv(cfg["data"]["aware_mapping"])
 

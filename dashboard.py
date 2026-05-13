@@ -57,7 +57,8 @@ from utils.aware_kpi import (
     TARGET_ACCESS_PCT,
     TARGET_RESERVE_PCT,
 )
-from utils.manual_prediction import render_manual_prediction
+from utils.manual_prediction import render_manual_prediction  # dormant — kept for rollback
+from utils.personalised_guidance import render_personalised_guidance
 from utils.naps_export import build_naps_audit, generate_naps_export, get_audit_summary
 # from utils.tester_notes import render_tester_notes  # disabled: Test Mode
 
@@ -96,6 +97,9 @@ def get_provider():
             "Please run `train_models.py` first."
         )
         registry = None
+    # Ward/hospital casing normalisation happens at the data source inside
+    # MockDataProvider.__init__ (CHANGE_REQUEST_general_guidance_released_and_casing.md
+    # Task 2) — no further normalisation needed here.
     return MockDataProvider(cfg, registry)
 
 provider = get_provider()
@@ -346,15 +350,37 @@ def _gen_filter_df_long(
 ) -> pd.DataFrame:
     """Filter _df_long to the slice matching the user's General-tab filters."""
     out = df
+    # Only released laboratory results are counted in General Guidance —
+    # matches the Personalised Guidance cohort engine and the antibiotic
+    # rate table.  Applied here (upstream) rather than only in
+    # _gen_compute_abx_rates so the "Matching isolates" metric and
+    # _gen_top_organisms also operate on released-only data.
+    # See CHANGE_REQUEST_general_guidance_released_and_casing.md Task 3.
+    if "released" in out.columns:
+        out = out[out["released"]]
     if sex_code:
         out = out[out["sex"].astype(str).str.upper() == sex_code.upper()]
     if age_lo is not None and age_hi is not None:
         out = out[out["age"].between(int(age_lo), int(age_hi), inclusive="both")]
     if sample_type:
         out = out[out["sample_type"] == sample_type]
-    if hospital:
+    # Normalise filter values before comparison.  The df columns are already
+    # uppercase-stripped at the data source (MockDataProvider.__init__,
+    # see CHANGE_REQUEST_general_guidance_released_and_casing.md Task 2);
+    # this block uppercases the FILTER value so the comparison is
+    # case-insensitive end-to-end.  The sentinel tuples cover every "All / Not
+    # specified" string used by any tab so this helper is reusable —
+    # tab_general's _gen_val() converts "— Not specified —" to None upstream,
+    # but defensive checking here protects future callers from the
+    # Antibiogram Explorer / KPI tabs which use "All Wards" / "All Hospitals".
+    # See CHANGE_REQUEST_general_guidance_released_and_casing.md Task 6.
+    _HOSPITAL_SENTINELS = ("All", "All hospitals", "All Hospitals", "— Not specified —", "")
+    _WARD_SENTINELS     = ("All", "All wards",     "All Wards",     "— Not specified —", "")
+    if hospital and hospital not in _HOSPITAL_SENTINELS:
+        hospital = hospital.strip().upper()
         out = out[out["hospital"] == hospital]
-    if ward:
+    if ward and ward not in _WARD_SENTINELS:
+        ward = ward.strip().upper()
         out = out[out["ward"] == ward]
     return out
 
@@ -626,6 +652,9 @@ def _gen_render_filtered_epi_table(rates_df: "pd.DataFrame | None") -> None:
     st.dataframe(display, width="stretch", hide_index=True)
 
 
+# Data flow: get_provider() → provider._df_long → _gen_filter_df_long(...) → _gen_compute_abx_rates(slice_df=...)
+# Ward/hospital casing normalisation must be applied before this point
+# (handled inside get_provider() — see CHANGE_REQUEST_ward_casing_general_guidance.md Task 1).
 def _gen_compute_abx_rates(
     slice_df: pd.DataFrame,
     aware_df: pd.DataFrame,
@@ -780,6 +809,11 @@ with tab_general:
         "Leave fields blank to see local trends for the most frequent organisms."
     )
 
+    # Task 4 (CHANGE_REQUEST_ward_casing_general_guidance.md): no-op verified.
+    # `_gen_df` is the same reference as `provider._df_long`, which Task 1
+    # normalised to uppercase-stripped ward/hospital at cache-load time inside
+    # get_provider().  Therefore .unique() below yields a single canonical
+    # casing per physical location — no duplicate {GPR, Gpr} entries.
     _gen_df = provider._df_long
     _gen_all_organisms   = sorted(_gen_df["organism"].dropna().unique().tolist())
     _gen_all_sample_types = provider.get_available_sample_types()
@@ -902,13 +936,23 @@ with tab_general:
                     hospital    = _gen_hospital_v,
                     ward        = _gen_ward_v,
                 )
-                # Time-period cutoff anchored to slice's max episode_date.
+                # Time-period cutoff — anchor depends on config:
+                #   "data"  = max episode_date (PoC / static CSV)
+                #   "today" = current date     (production / live LIS)
                 if not _slice.empty:
-                    _max = _slice["episode_date"].max()
-                    if pd.notna(_max):
+                    _anchor_mode = str(
+                        provider._cfg.get("recommendation", {}).get(
+                            "cohort_lookback_anchor", "data"
+                        )
+                    ).strip().lower()
+                    if _anchor_mode == "today":
+                        _anchor = pd.Timestamp.today().normalize()
+                    else:
+                        _anchor = provider._df_long["episode_date"].max()
+                    if pd.notna(_anchor):
                         _slice = _slice[
                             _slice["episode_date"]
-                            >= _max - pd.Timedelta(days=_gen_lookback_days)
+                            >= _anchor - pd.Timedelta(days=_gen_lookback_days)
                         ]
 
                 if _slice.empty:
@@ -975,12 +1019,21 @@ with tab_general:
                     hospital    = _gen_hospital_v,
                     ward        = _gen_ward_v,
                 )
-                # Apply time-period cutoff (anchored to the slice's max date so historic
-                # / replayed data behaves correctly — same pattern as Antibiogram Explorer).
+                # Time-period cutoff — anchor depends on config:
+                #   "data"  = max episode_date (PoC / static CSV)
+                #   "today" = current date     (production / live LIS)
                 if not filtered.empty:
-                    _max_date = filtered["episode_date"].max()
-                    if pd.notna(_max_date):
-                        _cutoff = _max_date - pd.Timedelta(days=_gen_lookback_days)
+                    _anchor_mode = str(
+                        provider._cfg.get("recommendation", {}).get(
+                            "cohort_lookback_anchor", "data"
+                        )
+                    ).strip().lower()
+                    if _anchor_mode == "today":
+                        _anchor_dt = pd.Timestamp.today().normalize()
+                    else:
+                        _anchor_dt = provider._df_long["episode_date"].max()
+                    if pd.notna(_anchor_dt):
+                        _cutoff = _anchor_dt - pd.Timedelta(days=_gen_lookback_days)
                         filtered = filtered[filtered["episode_date"] >= _cutoff]
                 top_orgs, total_isolates = _gen_top_organisms(filtered, n=_GEN_TOP_ORGANISMS)
 
@@ -1355,19 +1408,15 @@ with tab_personal:
 
 
     # ------------------------------------------------------------------
-    # ANTIBIOTIC GUIDANCE — Manual Input (Test Mode)
-    # Auto and Quick Prediction modes were removed; Auto will return when
-    # LiveDataProvider is wired up. Quick Prediction is covered by the
-    # General Antibiotic Guidance tab.
+    # ANTIBIOTIC GUIDANCE — layered statistics engine (non-ML).
+    # Layer 1: patient-history rule (prior R flags)
+    # Layer 2: stratified cohort antibiogram with hierarchical fallback
+    # The legacy render_manual_prediction is kept importable but no longer
+    # called from this tab. See backend/cohort_recommendation.py for the
+    # engine and utils/personalised_guidance.py for the UI.
     # ------------------------------------------------------------------
     st.header("Antibiotic Guidance")
-    # st.caption(                                            # disabled: Test Mode
-    #     "Enter patient demographics and episode features manually. "
-    #     "Designed for post-training validation: look up a real M# in the LIS, "
-    #     "enter the features here, and compare the prediction to the actual result."
-    # )
-    render_manual_prediction(provider)
-    # render_tester_notes(_man_rec_data, _man_form_values)  # disabled: Test Mode
+    render_personalised_guidance(provider)
 
 
 # ==========================================================================

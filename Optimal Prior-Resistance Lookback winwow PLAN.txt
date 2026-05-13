@@ -1,0 +1,156 @@
+Plan: Research-Aligned Roadmap for Personalised Antibiotic Guidance
+Context
+The attached research synthesis identifies the highest-yield refinements to the current Layer 1 patient-history rule. The current engine (backend/cohort_recommendation.py) uses a uniform 365-day hard exclusion for any prior R result, plus a "caution" badge for same-class R within 12 months. The research describes this as "defensible as a safety floor but suboptimal":
+
+For β-lactams (amoxicillin, augmentin, cefalexin) the OR for repeat resistance roughly halves at 3–6 months and converges to background by ~36 months (Honda 2025, IORD n=10,216) — so a uniform 365-day hard exclude over-excludes most β-lactams.
+For fluoroquinolones and trimethoprim the signal persists well beyond 12 months (Honda 2025 OR ≈ 2–4 at >12m vs ~baseline for β-lactams) — uniform 365-day under-excludes for these classes.
+The strongest real-world precedents (Sunnybrook IDEAS — MacFadden 2018; Maccabi UTIS — Yelin 2019; Goodman 2023 ICHE ESBL decision tree) all use class- or phenotype-aware lookback rather than uniform.
+Real-world deployments emphasise prior-isolate surfacing as the dominant clinical-utility signal, not modelling sophistication.
+The user wants a one-step-at-a-time roadmap that prioritises proven real-world approaches and defers complex/v2 work. This plan structures four phases — only Phase 1 is detailed for immediate execution; Phases 2–4 are outlined for ordering.
+
+Data feasibility check (already verified against microsens_enriched.csv):
+Phenotype marker	Rows	Implication
+flucloxacillin on S. aureus	17,764 rows	✅ MRSA detection feasible (S. aureus + flucloxacillin R)
+ceftriaxone	3,395 rows	✅ "3GC-R Enterobacterales" proxy feasible
+ceftazidime	2,496 rows	✅ Supports 3GC-R proxy
+meropenem	453 rows	⚠ CPE detection feasible but sparse
+cefoxitin	0 rows	❌ Strict ESBL-vs-AmpC discrimination not feasible without cefoxitin
+oxacillin, methicillin, imipenem, ertapenem, cefotaxime, cefepime	0 rows each	Local panel uses flucloxacillin / meropenem only
+This means Phase 2 must use a "3GC-R Enterobacterales" proxy flag rather than a strict ESBL flag — clinically meaningful and still aligned with the research's class-propagation intent, but a softer label.
+
+Phase 1 Plan (next CR): Tiered Lookback Framework
+Intended outcome
+Replace the binary prior_R_1y == 1 gate with a 3-tier classification: hard_exclude / caution / no_flag.
+Add a 90-day "very recent R" intensifier badge that visually emphasises strong-evidence hard-excludes (uses already-computed prior_R_90d).
+Add an "extended caution" window (12–24 months) for fluoroquinolones and folate inhibitors per Honda 2025 — these antibiotics surface as "Use with caution — prior R recorded N months ago" rather than disappearing from the caution list at 12 months.
+Make all tier boundaries config-driven per drug class in config.yaml, so Phase 2/3 can refine without code changes.
+Day-1 hard-exclusion set is unchanged. This phase changes UI tier emphasis and adds informational cautions, not exclusion behaviour.
+Files modified
+File	Change
+config.yaml	New recommendation.prior_resistance_tiers block: per-drug-class hard_exclude_days, caution_days. Defaults chosen to preserve current behaviour + add Honda-aligned extended caution for FQ/folate.
+backend/cohort_recommendation.py	(a) Add _classify_prior_resistance_tier() helper that returns ("hard_exclude" | "caution" | "no_flag", days_since_R, rationale) per antibiotic. (b) Replace the binary if prior_R_1y: gate in recommend_personalised with the tier classifier. (c) Compute prior_R_24m (new flag, 24-month window) for FQ/folate. (d) Surface tier, days_since_R, rationale in every entry of recommendations and prior_resistant_excluded.
+utils/personalised_guidance.py	Render the new tier in the Patient History panel and per-recommendation captions. New badges: "⛔ Very recent R (≤90 days)" (intensifier), existing "⚠ Caution — same drug-class R", new "⚠ Caution — historical R (12–24m)" for FQ/folate.
+File	Status	Reason
+backend/feature_engineering.py compute_patient_features_for_prediction	Likely UNCHANGED for Phase 1. The helper already returns prior_R_90d, prior_R_1y, prior_class_R_1y and drug-class info via drug_class_mapping.csv. We add a prior_R_24m field there only if cleanest — alternative is to compute it locally in _patient_history_flags.	
+dashboard.py, tab_general, tab_data	UNCHANGED. Personalised tab only.	
+Phase 2/3 work	Deferred.	
+Detailed step-by-step
+Step 1 — Config-driven tier table
+Add to config.yaml under recommendation::
+
+  # ----- Tiered lookback for prior-resistance flagging (Phase 1) -----
+  # Each drug class maps to (hard_exclude_days, caution_days).
+  # hard_exclude_days  : if patient had R for this antibiotic within N days, hard-exclude.
+  # caution_days       : if R within (hard_exclude_days, caution_days], display "caution".
+  # Defaults preserve current behaviour (365d hard exclude) and add extended caution
+  # for fluoroquinolones / folate inhibitors per Honda 2025 (J Antimicrob Chemother).
+  prior_resistance_tiers:
+    default:               { hard_exclude_days: 365, caution_days: 365 }
+    fluoroquinolones:      { hard_exclude_days: 365, caution_days: 730 }   # +12m caution
+    folate_inhibitors:     { hard_exclude_days: 365, caution_days: 730 }   # +12m caution
+    # β-lactam class entries here keep the conservative default until local validation
+    # supports relaxation (see Honda OR table in the research synthesis).
+  prior_resistance_very_recent_days: 90   # "Very recent R" UI intensifier
+These defaults intentionally preserve today's exclusion set. Only the UI gains a "very recent" badge and a new FQ/folate caution stripe between 12–24 months.
+
+Step 2 — Tier classifier helper
+In backend/cohort_recommendation.py, add a function _classify_prior_resistance_tier() that takes:
+
+antibiotic_lower (string)
+the patient's prior-R history for that antibiotic (most recent R date, or "never R")
+episode_date (the current sample's reference date — Layer 1 anchor stays as episode_date, NOT today)
+the per-class config block
+…and returns (tier, days_since_R, rationale_text) where tier ∈ {"hard_exclude", "caution", "no_flag"}. The helper looks up the antibiotic's class via data/drug_class_mapping.csv (already loaded by compute_patient_features_for_prediction).
+
+Pseudocode:
+
+def _classify_prior_resistance_tier(abx_lower, last_R_date, episode_date,
+                                    tier_cfg, very_recent_days):
+    if last_R_date is None:
+        return "no_flag", None, ""
+    days = (episode_date - last_R_date).days
+    drug_class = _abx_to_class.get(abx_lower, "default")
+    cfg = tier_cfg.get(drug_class, tier_cfg["default"])
+    if days <= cfg["hard_exclude_days"]:
+        intensifier = " (≤90d — very recent)" if days <= very_recent_days else ""
+        return "hard_exclude", days, f"Prior R {days}d ago{intensifier}"
+    if days <= cfg["caution_days"]:
+        return "caution", days, f"Prior R {days}d ago (historical, within caution window)"
+    return "no_flag", days, ""
+Step 3 — Compute "most recent R date" per antibiotic
+Extend _patient_history_flags in cohort_recommendation.py to compute last_R_date per antibiotic alongside the existing flags. This is a small additional aggregation against df_long (same patient_id + antibiotic_lower + result_clean=='R' + released, take max(episode_date)).
+
+This makes the binary prior_R_1y / prior_R_90d flags into a continuous "days since last R" metric — necessary for tiered classification. The boolean flags can be kept as derived shortcuts for backward compatibility.
+
+Step 4 — Replace the binary gate in recommend_personalised
+Currently (line 499):
+
+if prior_R_1y:
+    prior_resistant_excluded.append({...})
+    continue
+Replace with:
+
+tier, days_since_R, rationale = _classify_prior_resistance_tier(
+    abx_lower, last_R_date, episode_date, tier_cfg, very_recent_days)
+if tier == "hard_exclude":
+    prior_resistant_excluded.append({
+        ..., "tier": tier, "days_since_R": days_since_R,
+        "rationale": rationale, "very_recent": days_since_R <= very_recent_days
+    })
+    continue
+# tier == "caution" or "no_flag" — antibiotic stays in recommendations,
+# but caution status surfaces in the per-row caption.
+recommendations.append({
+    ..., "prior_R_tier": tier, "prior_R_days": days_since_R,
+    "prior_R_rationale": rationale, "prior_class_R_1y": prior_class_R_1y,
+})
+The prior_class_R_1y caution badge from the previous implementation stays as a separate signal — they don't conflict. A row can simultaneously be "no prior R for this antibiotic" AND "prior R in same drug class".
+
+Step 5 — UI updates
+In utils/personalised_guidance.py _render_recommendations:
+
+For excluded antibiotics, render the existing red ❌ block but distinguish "Very recent R (≤90 days)" with stronger emphasis (e.g., add a sub-badge or red border) when entry["very_recent"] is true.
+For caution-tier antibiotics (present in recommendations but with prior_R_tier == "caution"), add a new caption line: ⚠ Historical R recorded {days_since_R} days ago (use the rationale text).
+The existing prior_class_R_1y caption is preserved.
+Verification
+Programmatic probe (read-only, post-edit):
+
+import pandas as pd
+from backend.data_pipeline import load_config
+from backend.data_providers.mock import MockDataProvider
+from backend.cohort_recommendation import recommend_personalised
+
+cfg = load_config()
+prov = MockDataProvider(cfg, None)
+
+# Find a patient with prior R for a fluoroquinolone (or other class) > 12 months ago.
+df = prov._df_long
+r_pairs = df[(df["result_clean"] == "R") & (df["antibiotic_lower"] == "ciprofloxacin")]
+# Pick a patient with ≥2 episodes spanning >12 months, last R >12m before most recent episode.
+# (Probe details: load such a patient, call recommend_personalised, inspect
+#  recommendations[]["prior_R_tier"] == "caution" with days_since_R between 365–730.)
+
+# Reference case M871092 (ENFA, Urine, Female): no prior R for this patient,
+# so all antibiotics return prior_R_tier == "no_flag" → recommendation set unchanged.
+Functional Streamlit checks:
+
+Reference case M871092 (no prior R) — Day-1 behaviour unchanged: same recommendations, same N=214 for Amoxicillin, no new exclusions, no caution stripes for prior R.
+Patient with prior R within 90 days for any antibiotic — that antibiotic appears in the "Excluded due to prior resistance" section with the new "Very recent (≤90d)" intensifier badge.
+Patient with prior R 10–12 months ago for amoxicillin — antibiotic still hard-excluded (default hard_exclude_days = 365). No behaviour change vs current.
+Patient with prior R 14 months ago for ciprofloxacin — antibiotic now appears in the recommendations list with a caution caption ("Historical R recorded 420 days ago"). Previously it would have had no flag because >12m. Honda-aligned.
+Patient with prior R 30 months ago for ciprofloxacin — antibiotic in recommendations, no caution (beyond 730-day caution window).
+Phase boundary smoke: General Guidance, Antibiogram Explorer, KPIs unchanged.
+Critical files referenced (for the executor)
+backend/cohort_recommendation.py:_patient_history_flags — extend to compute last_R_date per antibiotic (Step 3).
+backend/cohort_recommendation.py:recommend_personalised — replace binary gate (Step 4).
+backend/feature_engineering.py:compute_patient_features_for_prediction — already provides drug-class mapping; can be reused or duplicated locally.
+data/drug_class_mapping.csv — full class taxonomy already curated.
+utils/personalised_guidance.py:_render_recommendations — UI render site (Step 5).
+config.yaml — new prior_resistance_tiers block (Step 1).
+What Phase 1 intentionally does NOT change
+ESBL/AmpC/MRSA/CPE phenotype detection — Phase 2 (next CR).
+24-month MRSA flag extension — Phase 2.
+Recurrence count and MDR-flag UI surfacing — Phase 3.
+Continuous decay function, empirical-Bayes smoothing — v2 / deferred.
+The episode_date anchor for Layer 1 history — preserved. Cohort %S is today-anchored (Bug 2 fix in earlier CR); history flags remain episode_date-anchored by clinical convention.
+General Guidance, Antibiogram Explorer, KPI tabs — out of scope.

@@ -139,6 +139,10 @@ def compute_antibiogram(
     )
 
     # ---- Base filter (released only) ---------------------------------
+    # Released-only filtering is applied here AND in get_antibiogram_organisms
+    # (line ~72) AND in get_antibiogram_antibiotics (line ~91).  Task 4 of
+    # CHANGE_REQUEST_general_guidance_released_and_casing.md verified: no
+    # additional filter required.
     base = df_long[df_long["released"]].copy()
     base["abx_lower"] = base["antibiotic"].str.strip().str.lower()
 

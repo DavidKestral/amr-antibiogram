@@ -93,6 +93,14 @@ recommendation:
   min_organism_antibiotic_results: 10   # exclude antibiotic if organism has <N released results in training data
   sparse_sample_warning_threshold: 150  # amber "Limited data" warning if n_train < this
   max_ece_warning: 0.10                 # log warning if Expected Calibration Error exceeds this
+
+  # ----- Cohort (non-ML) recommendation engine — Personalised Guidance tab -----
+  cohort_min_cell_n: 30                 # below this, hierarchical fallback fires (drop ward→age→sex→hospital)
+  cohort_min_after_broaden: 10          # if still <N after full broadening, suppress antibiotic
+  cohort_recommend_pct: 80.0            # %S threshold for "Recommended" status
+  cohort_caution_pct: 50.0              # below this %S the status is "Avoid"
+  cohort_lookback_months: 24            # restrict cohort %S to released results within last N months (history flags unaffected)
+  cohort_lookback_anchor: "data"         # "data" = anchor to max episode_date in dataset (for PoC/static CSV); "today" = anchor to current date (for production/live LIS)
   per_antibiotic_overrides:
     Meropenem: 0.95
     Imipenem: 0.95
