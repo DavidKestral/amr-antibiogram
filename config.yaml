@@ -101,6 +101,21 @@ recommendation:
   cohort_caution_pct: 50.0              # below this %S the status is "Avoid"
   cohort_lookback_months: 24            # restrict cohort %S to released results within last N months (history flags unaffected)
   cohort_lookback_anchor: "data"         # "data" = anchor to max episode_date in dataset (for PoC/static CSV); "today" = anchor to current date (for production/live LIS)
+
+  # ----- Tiered lookback for prior-resistance flagging (Phase 1) -----
+  # Each drug class maps to {hard_exclude_days, caution_days}.
+  # hard_exclude_days  : if patient had R for this antibiotic within N days, hard-exclude.
+  # caution_days       : if R within (hard_exclude_days, caution_days], display "caution".
+  # Defaults preserve current behaviour (365d hard-exclude) and add extended caution
+  # for fluoroquinolones / folate inhibitors per Honda 2025 (J Antimicrob Chemother).
+  prior_resistance_tiers:
+    default:               { hard_exclude_days: 365, caution_days: 365 }
+    fluoroquinolones:      { hard_exclude_days: 365, caution_days: 730 }   # +12m caution (Honda 2025: OR 2-4 persists >12m)
+    folate_inhibitors:     { hard_exclude_days: 365, caution_days: 730 }   # +12m caution (Honda 2025: trimethoprim signal >12m)
+    # β-lactam class entries keep the conservative default (365d) until local
+    # validation supports relaxation (see Honda OR table in the research synthesis).
+  prior_resistance_very_recent_days: 90   # "Very recent R" UI intensifier badge
+
   per_antibiotic_overrides:
     Meropenem: 0.95
     Imipenem: 0.95

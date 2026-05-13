@@ -255,6 +255,15 @@ def _render_history_panel(rec_data: dict, provider: "DataProvider", patient_id: 
             "⚠ Documented prior resistance (≤12 months): "
             + ", ".join(f"**{a}**" for a in abx_R_1y)
         )
+    # Extended caution: antibiotics with historical R beyond 12m but within
+    # the class-specific caution window (e.g. fluoroquinolones 12–24m).
+    abx_caution = summary.get("antibiotics_with_prior_R_caution") or []
+    if abx_caution:
+        st.warning(
+            "⚠ Historical resistance in extended caution window for: "
+            + ", ".join(f"**{a}**" for a in abx_caution)
+            + ". Review prior results before recommending."
+        )
     if abx_class and not abx_R_1y:
         st.warning(
             "⚠ Prior resistance in the same drug class (≤12 months) for: "
@@ -344,6 +353,11 @@ def _render_recommendations(rec_data: dict) -> None:
                         f"due to N<{thresholds.get('min_cell_n', 30)} at the strict level. "
                         f"Cohort: {lookback_phrase}."
                     )
+                if r.get("prior_R_tier") == "caution":
+                    caption_parts.append(
+                        f"⚠ **Historical R recorded {r.get('prior_R_days', '?')}d ago** — "
+                        f"within extended caution window. Review prior results."
+                    )
                 if r.get("prior_class_R_1y"):
                     caption_parts.append(
                         "⚠ Patient has prior resistance to **another drug in the same class** (≤12 months)."
@@ -356,14 +370,22 @@ def _render_recommendations(rec_data: dict) -> None:
         st.divider()
         st.markdown("##### Excluded due to prior documented resistance")
         st.caption(
-            "These antibiotics have documented R for this patient in the last 12 months "
-            "and are excluded from the ranked recommendations regardless of cohort %S."
+            "These antibiotics have documented R for this patient within the "
+            "hard-exclusion window and are excluded from ranked recommendations "
+            "regardless of cohort %S."
         )
         for r in excluded:
-            window = "≤90d" if r.get("prior_R_90d") else "≤12m"
+            very_recent = r.get("very_recent", False)
+            days = r.get("days_since_R")
+            if very_recent and days is not None:
+                window_label = f"⛔ Very recent R — {days}d ago"
+            elif days is not None:
+                window_label = f"Prior R — {days}d ago"
+            else:
+                window_label = "Prior R (≤12m)"  # fallback
             st.error(
                 f"❌ **{r['antibiotic']}** &nbsp; {_aware_badge(r['aware_category'])} "
-                f"&nbsp; — Prior R ({window}). Cohort %S would have been "
+                f"&nbsp; — {window_label}. Cohort %S would have been "
                 f"{r['pct_susceptible']:.1f}% (N={r['n_tested']}).",
                 icon=None,
             )

@@ -73,6 +73,60 @@ def _classify_status(pct_susceptible: float, *, recommend_pct: float, caution_pc
 
 
 # ---------------------------------------------------------------------------
+# Drug class mapping
+# ---------------------------------------------------------------------------
+
+def _load_drug_class_mapping(cfg: dict) -> Dict[str, str]:
+    """Build lowercase antibiotic -> drug_class lookup from drug_class_mapping.csv."""
+    path = cfg.get("data", {}).get("drug_class_mapping", "data/drug_class_mapping.csv")
+    dc_map = pd.read_csv(path)
+    dc_map["antibiotic_lower"] = dc_map["antibiotic"].str.strip().str.lower()
+    return dict(zip(dc_map["antibiotic_lower"], dc_map["drug_class"]))
+
+
+# ---------------------------------------------------------------------------
+# Tiered prior-resistance classification (Phase 1)
+# ---------------------------------------------------------------------------
+
+def _classify_prior_resistance_tier(
+    abx_lower: str,
+    last_R_date: Optional[pd.Timestamp],
+    episode_date: pd.Timestamp,
+    tier_cfg: dict,
+    very_recent_days: int,
+    abx_to_class: Dict[str, str],
+) -> Tuple[str, Optional[int], str]:
+    """
+    Classify prior-resistance tier for a single antibiotic.
+
+    Returns
+    -------
+    (tier, days_since_R, rationale_text)
+      tier ∈ {"hard_exclude", "caution", "no_flag"}
+      days_since_R : int or None
+      rationale_text : human-readable explanation
+    """
+    if last_R_date is None:
+        return "no_flag", None, ""
+    days = (episode_date - pd.Timestamp(last_R_date)).days
+    if days < 0:
+        return "no_flag", None, ""
+    drug_class = abx_to_class.get(abx_lower, "default")
+    cfg_entry = tier_cfg.get(drug_class, tier_cfg.get("default", {
+        "hard_exclude_days": 365, "caution_days": 365,
+    }))
+    hard_days = int(cfg_entry.get("hard_exclude_days", 365))
+    caution_days_limit = int(cfg_entry.get("caution_days", 365))
+    if days <= hard_days:
+        very_recent = days <= very_recent_days
+        tag = " (very recent)" if very_recent else ""
+        return "hard_exclude", days, f"Prior R {days}d ago{tag}"
+    if days <= caution_days_limit:
+        return "caution", days, f"Historical R recorded {days}d ago"
+    return "no_flag", days, ""
+
+
+# ---------------------------------------------------------------------------
 # AWaRe lookup
 # ---------------------------------------------------------------------------
 
@@ -263,6 +317,20 @@ def _patient_history_flags(
     ]
     n_prior_episodes = int(prior["episode_id"].nunique()) if not prior.empty else 0
 
+    # --------------------------------------------------
+    # Compute last_R_date per antibiotic (organism-specific) for tiered lookback.
+    # This mirrors the organism filter used by compute_patient_features_for_prediction
+    # (prior_R_1y is organism-stratified — see feature_engineering.py Option A).
+    # --------------------------------------------------
+    _prior_R_organism = prior[
+        (prior["result_clean"] == "R")
+        & (prior["organism"].astype(str).str.strip() == organism.strip())
+    ] if not prior.empty else prior
+    _last_R_dates: Dict[str, pd.Timestamp] = {}
+    if not _prior_R_organism.empty and "antibiotic_lower" in _prior_R_organism.columns:
+        _last_R_by_abx = _prior_R_organism.groupby("antibiotic_lower")["episode_date"].max()
+        _last_R_dates = _last_R_by_abx.to_dict()
+
     per_abx: Dict[str, dict] = {}
     abx_R_1y: List[str] = []
     abx_R_90d: List[str] = []
@@ -293,6 +361,7 @@ def _patient_history_flags(
             "prior_class_R_1y":          int(feats.get("prior_class_R_1y", 0) or 0),
             "prior_MDR_flag_1y":         int(feats.get("prior_MDR_flag_1y", 0) or 0),
             "prior_resistance_burden_1y": int(feats.get("prior_resistance_burden_1y", 0) or 0),
+            "last_R_date":               _last_R_dates.get(abx_lower),
         }
         per_abx[abx_lower] = flag
 
@@ -467,6 +536,13 @@ def recommend_personalised(
     prior_resistant_excluded: List[dict] = []
     insufficient_data: List[str] = []
 
+    # Tiered lookback configuration (Phase 1)
+    tier_cfg = rec_cfg.get("prior_resistance_tiers", {
+        "default": {"hard_exclude_days": 365, "caution_days": 365},
+    })
+    very_recent_days = int(rec_cfg.get("prior_resistance_very_recent_days", 90))
+    abx_to_class = _load_drug_class_mapping(cfg)
+
     for abx in antibiotics:
         abx_lower = abx.strip().lower()
         cell = _compute_antibiotic_cell(
@@ -488,15 +564,21 @@ def recommend_personalised(
         })
 
         l1 = per_abx_flags.get(abx_lower, {})
-        prior_R_1y = bool(l1.get("prior_R_1y"))
         prior_R_90d = bool(l1.get("prior_R_90d"))
         prior_class_R_1y = bool(l1.get("prior_class_R_1y"))
+
+        # --- Tiered prior-resistance classification (replaces binary prior_R_1y gate) ---
+        last_R_date = l1.get("last_R_date")
+        tier, days_since_R, rationale = _classify_prior_resistance_tier(
+            abx_lower, last_R_date, episode_date,
+            tier_cfg, very_recent_days, abx_to_class,
+        )
 
         if cell is None:
             insufficient_data.append(abx)
             continue
 
-        if prior_R_1y:
+        if tier == "hard_exclude":
             prior_resistant_excluded.append({
                 "antibiotic":      abx,
                 "aware_category":  aware["aware_category"],
@@ -505,6 +587,10 @@ def recommend_personalised(
                 "pct_susceptible": cell["pct_susceptible"],
                 "prior_R_90d":     prior_R_90d,
                 "strata_used":     cell["strata_used"],
+                "tier":            tier,
+                "days_since_R":    days_since_R,
+                "rationale":       rationale,
+                "very_recent":     days_since_R is not None and days_since_R <= very_recent_days,
             })
             continue
 
@@ -527,11 +613,19 @@ def recommend_personalised(
             "broadened_from_strict": cell["broadened_from_strict"],
             "prior_class_R_1y":      prior_class_R_1y,
             "status":                status,
+            "prior_R_tier":          tier,
+            "prior_R_days":          days_since_R,
+            "prior_R_rationale":     rationale,
         })
 
     # Rank: AWaRe tier ascending (Access < Watch < Reserve < Not classified),
     # then pct_susceptible descending.
     recommendations.sort(key=lambda r: (r["aware_rank"], -r["pct_susceptible"]))
+
+    # Enrich history summary with tiered-lookback information
+    history_summary["antibiotics_with_prior_R_caution"] = sorted(set(
+        r["antibiotic"] for r in recommendations if r.get("prior_R_tier") == "caution"
+    ))
 
     # Cohort total N at the strictest level (for the header caption) — within lookback
     strict_mask = _build_strict_mask(
