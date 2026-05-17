@@ -96,7 +96,21 @@ Key methods: `get_patient_list()`, `get_episodes()`, `get_ml_prediction()`, `get
 ### Cohort Recommendation Engine (`backend/cohort_recommendation.py`)
 The current Personalised Guidance engine — replaces per-model ML inference with a two-layer non-ML pipeline:
 
-**Layer 1 — Patient-history rule:** Surfaces the patient's prior documented resistance per antibiotic. Antibiotics where `prior_R_1y == 1` are hard-excluded from recommendations.
+**Layer 1 — Patient-history rule (Phase 1 tiered lookback):** Computes per-antibiotic prior-resistance flags from strictly-prior released results. Instead of a simple `prior_R_1y` binary gate, a **tiered lookback** classifies each antibiotic into one of three outcomes:
+- `hard_exclude` — prior R within `hard_exclude_days` (default 365 for all classes) → antibiotic removed from recommendations entirely
+- `caution` — prior R within `(hard_exclude_days, caution_days]` → antibiotic remains in recommendations with a ⚠ historical-R caption
+- `no_flag` — prior R older than `caution_days`, or no prior R → no flag shown
+
+Drug-class-specific windows (Honda 2025, J Antimicrob Chemother — OR ≈ 2–4 beyond 12m):
+- `fluoroquinolones`: hard_exclude 365d / caution 730d
+- `folate_inhibitors`: hard_exclude 365d / caution 730d
+- All other classes (`default`): hard_exclude 365d / caution 365d (equivalent to original behaviour)
+
+Class membership resolved via `data/drug_class_mapping.csv` through `_load_drug_class_mapping(cfg)`. Returns 96 mappings (lowercase antibiotic → lowercase drug class).
+
+**`_patient_history_flags()` return contract:** `per_abx_flags` dict maps `antibiotic_lower → {prior_R_90d, prior_R_1y, prior_class_R_1y, prior_MDR_flag_1y, prior_resistance_burden_1y, last_R_date}`. `last_R_date` is `pd.Timestamp | None` — the most recent prior R date for that organism/antibiotic pair, used by `_classify_prior_resistance_tier()` for continuous day-count comparison.
+
+**`prior_resistant_excluded` entry shape contract:** Each entry must contain `{antibiotic, aware_category, aware_rank, n_tested, pct_susceptible, prior_R_90d, strata_used, tier, days_since_R, rationale, very_recent}`. `prior_R_90d` (fixed 90d boolean, backward-compat) and `very_recent` (config-driven `prior_resistance_very_recent_days`, Phase 1 badge) are distinct — do not use them interchangeably. UI renderer in `personalised_guidance.py` reads `very_recent` for the ⛔ badge and never reads `prior_R_90d` from individual excluded entries.
 
 **Layer 2 — Stratified cohort antibiogram ("patients like this"):** Filters `_df_long` by `{organism, sample_type, hospital, ward, sex, age_group}` and computes `%S` per antibiotic on released results only. When the strict cell has `n_tested < cohort_min_cell_n` (default 30), hierarchical fallback fires: drop ward → drop age → drop sex → drop hospital. The base level is `{organism, sample_type}`; if still below `cohort_min_after_broaden` (default 10), the antibiotic is suppressed entirely.
 
@@ -156,6 +170,8 @@ All tunable parameters live here:
 - `recommendation.default_threshold`, `floor_threshold`, `per_antibiotic_overrides`
 - `recommendation.cohort_lookback_months` (24), `cohort_lookback_anchor` (`"data"` or `"today"`)
 - `recommendation.cohort_min_cell_n` (30), `cohort_min_after_broaden` (10), `cohort_recommend_pct` (80.0), `cohort_caution_pct` (50.0)
+- `recommendation.prior_resistance_tiers` — Phase 1 tiered lookback config. Each drug class maps to `{hard_exclude_days, caution_days}`. Keys must match lowercase class strings from `data/drug_class_mapping.csv`. Defined classes: `default` (365/365), `fluoroquinolones` (365/730), `folate_inhibitors` (365/730). β-lactam classes resolve to `default` until local validation supports relaxation.
+- `recommendation.prior_resistance_very_recent_days` (90) — config-driven threshold for the ⛔ "very recent R" UI intensifier badge (used in `very_recent` key of excluded entries; distinct from the fixed-90d `prior_R_90d` boolean)
 - `model.min_results_per_antibiotic` (100), `organism_min_frequency` (50)
 - `features.lookback_short_days` (90), `lookback_long_days` (365)
 - Feature flags: `app_features.aura_export`, `aware_kpi_dashboard`, `naps_export`, `aged_care_mode`

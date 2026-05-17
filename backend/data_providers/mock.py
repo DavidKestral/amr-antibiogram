@@ -185,6 +185,10 @@ class MockDataProvider(DataProvider):
             return pd.DataFrame()
 
         cols = [
+            # patient_id is included so _strictly_prior_mask can run on this
+            # frame without losing its patient-identity guarantee.  Display
+            # call sites filter columns explicitly so this is not user-visible.
+            "patient_id",
             "episode_date", "episode_id", "samp_seq",
             "sample_type", "site", "organism",
             "antibiotic", "result",

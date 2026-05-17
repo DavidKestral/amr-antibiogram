@@ -623,14 +623,33 @@ def _gen_style_susceptibility_grid(df: pd.DataFrame):
     return df.style.applymap(_cell_style).format(_fmt)
 
 
-def _gen_render_filtered_epi_table(rates_df: "pd.DataFrame | None") -> None:
+def _gen_render_filtered_epi_table(
+    rates_df: "pd.DataFrame | None",
+    *,
+    slice_n_isolates: "int | None" = None,
+    min_per_abx_n: int = 30,
+) -> None:
     """Render Antibiotic | AWaRe | N Tested | % Susceptible | % Resistant.
 
     Consumes the same `rates_df` used to build the recommendation, so the
     table and the rec list are derived from identical filtered data.
+
+    When `rates_df` is empty AND `slice_n_isolates > 0`, the message
+    distinguishes "no isolates at all" from "isolates exist but no antibiotic
+    reached the per-antibiotic min N" (Bug 3 fix — avoids contradiction with
+    the upstream "⚠️ Results based on only N isolates" warning).
     """
     if rates_df is None or rates_df.empty:
-        st.caption("No local resistance data for this combination.")
+        if slice_n_isolates and slice_n_isolates > 0:
+            st.caption(
+                f"{slice_n_isolates} isolates match the selected filters, but no "
+                f"single antibiotic was tested against ≥{min_per_abx_n} of them — "
+                "below the minimum threshold for a reliable susceptibility rate "
+                "(CLSI M39). Broaden filters (e.g., set Hospital or Ward to "
+                "'Not specified') to see per-antibiotic rates."
+            )
+        else:
+            st.caption("No local resistance data for this combination.")
         return
     display = (
         rates_df.sort_values(["aware_rank", "pct_susceptible"], ascending=[True, False])
@@ -975,9 +994,26 @@ with tab_general:
                     continue
 
                 if _n_isolates < 30:
+                    # Bug 2: surface the active filters so the user understands
+                    # why the cohort is small (vs Personalised Guidance which
+                    # broadens automatically when N<30 at the strict level).
+                    _active_filters = []
+                    if _gen_hospital_v: _active_filters.append(f"Hospital={_gen_hospital_v}")
+                    if _gen_ward_v:     _active_filters.append(f"Ward={_gen_ward_v}")
+                    if _gen_sex_code:
+                        _active_filters.append(
+                            f"Gender={'Male' if _gen_sex_code == 'M' else 'Female'}"
+                        )
+                    if _gen_age_lo is not None and _gen_age_hi is not None:
+                        _active_filters.append(f"Age={_gen_age_lo}–{_gen_age_hi}")
+                    _filter_hint = (
+                        f" Filters narrowing the cohort: {', '.join(_active_filters)}. "
+                        "Set any filter to 'Not specified' to see broader institution-wide rates."
+                        if _active_filters else ""
+                    )
                     st.warning(
                         f"⚠️ Results based on only {_n_isolates} isolates. "
-                        "Interpret with caution."
+                        "Interpret with caution." + _filter_hint
                     )
 
                 _rates = _gen_compute_abx_rates(_slice, provider._aware_df)
@@ -992,7 +1028,11 @@ with tab_general:
 
                 # ---- Local Resistance Rates --------------------------------
                 st.markdown("#### Local Resistance Rates")
-                _gen_render_filtered_epi_table(_rates)
+                _gen_render_filtered_epi_table(
+                    _rates,
+                    slice_n_isolates=_n_isolates,
+                    min_per_abx_n=30,
+                )
                 st.caption(
                     f"Based on local susceptibility data for **{_gen_organism_v}** "
                     f"from **{_st_run}** samples. "
@@ -1049,9 +1089,24 @@ with tab_general:
                     )
                 else:
                     if total_isolates < 30:
+                        # Bug 2: same active-filter hint as the organism-specified branch.
+                        _active_filters = []
+                        if _gen_hospital_v: _active_filters.append(f"Hospital={_gen_hospital_v}")
+                        if _gen_ward_v:     _active_filters.append(f"Ward={_gen_ward_v}")
+                        if _gen_sex_code:
+                            _active_filters.append(
+                                f"Gender={'Male' if _gen_sex_code == 'M' else 'Female'}"
+                            )
+                        if _gen_age_lo is not None and _gen_age_hi is not None:
+                            _active_filters.append(f"Age={_gen_age_lo}–{_gen_age_hi}")
+                        _filter_hint = (
+                            f" Filters narrowing the cohort: {', '.join(_active_filters)}. "
+                            "Set any filter to 'Not specified' to see broader institution-wide rates."
+                            if _active_filters else ""
+                        )
                         st.warning(
                             f"⚠️ Results based on only {total_isolates} isolates. "
-                            "Interpret with caution."
+                            "Interpret with caution." + _filter_hint
                         )
                     # Summary strip
                     _gs1, _gs2, _gs3 = st.columns(3)

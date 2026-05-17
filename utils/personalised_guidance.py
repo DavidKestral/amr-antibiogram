@@ -22,6 +22,7 @@ import pandas as pd
 import streamlit as st
 
 from backend.cohort_recommendation import recommend_personalised
+from backend.feature_engineering import _strictly_prior_mask
 
 if TYPE_CHECKING:
     from backend.data_providers.base import DataProvider
@@ -272,26 +273,51 @@ def _render_history_panel(rec_data: dict, provider: "DataProvider", patient_id: 
 
     with st.expander("Show prior microbiology results (released, before this episode)"):
         try:
-            tests = provider.get_patient_tests(patient_id)
-            episode_date = st.session_state.get("c4_episode_date")
-            if episode_date is not None and not tests.empty and "episode_date" in tests.columns:
-                tests = tests[pd.to_datetime(tests["episode_date"]) < pd.Timestamp(episode_date)]
-            if "released" in tests.columns:
-                tests = tests[tests["released"] == True]  # noqa: E712
-            if tests.empty:
-                st.caption("No prior released results found.")
+            current_episode_id = st.session_state.get("selected_episode_id")
+            current_episode_date = st.session_state.get("c4_episode_date")
+            if not current_episode_id:
+                # Fail CLOSED: without a current episode_id we cannot guarantee
+                # exclusion of the current episode's own rows.  Showing nothing
+                # is preferable to leaking same-episode results into a panel
+                # labelled "before this episode".
+                st.info(
+                    "Select a pending sample to identify the current episode "
+                    "before viewing prior microbiology results."
+                )
             else:
-                disp_cols = [
-                    c for c in ["episode_date", "samp_seq", "sample_type", "site",
-                                "organism", "antibiotic", "result"]
-                    if c in tests.columns
-                ]
-                tests_disp = tests[disp_cols].copy()
-                if "episode_date" in tests_disp.columns:
-                    tests_disp["episode_date"] = pd.to_datetime(
-                        tests_disp["episode_date"]
-                    ).dt.strftime("%d/%m/%Y")
-                st.dataframe(tests_disp, width="stretch", hide_index=True)
+                tests = provider.get_patient_tests(patient_id)
+                if tests.empty:
+                    st.caption("No prior released results found.")
+                elif "episode_id" not in tests.columns:
+                    # Defensive: provider schema should always include episode_id.
+                    st.caption("Prior-microbiology display unavailable (schema missing episode_id).")
+                else:
+                    ref_date = (
+                        pd.Timestamp(current_episode_date)
+                        if current_episode_date is not None
+                        else pd.Timestamp.now().normalize()
+                    )
+                    mask = _strictly_prior_mask(
+                        tests,
+                        patient_id=str(patient_id),
+                        current_episode_id=str(current_episode_id),
+                        current_episode_date=ref_date,
+                    )
+                    tests = tests[mask]
+                    if tests.empty:
+                        st.caption("No prior released results found.")
+                    else:
+                        disp_cols = [
+                            c for c in ["episode_date", "samp_seq", "sample_type", "site",
+                                        "organism", "antibiotic", "result"]
+                            if c in tests.columns
+                        ]
+                        tests_disp = tests[disp_cols].copy()
+                        if "episode_date" in tests_disp.columns:
+                            tests_disp["episode_date"] = pd.to_datetime(
+                                tests_disp["episode_date"]
+                            ).dt.strftime("%d/%m/%Y")
+                        st.dataframe(tests_disp, width="stretch", hide_index=True)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Failed to render prior microbiology")
             st.caption(f"Could not load prior results: {exc}")
@@ -466,6 +492,12 @@ def render_personalised_guidance(provider: "DataProvider") -> None:
                 ep_raw = form_values.get("episode_date")
                 episode_date = pd.Timestamp(ep_raw) if ep_raw is not None else pd.Timestamp.now().normalize()
 
+                # current_episode_id: source from session state set by the
+                # pending-sample click handler (dashboard.py).  Required by the
+                # engine's strictly-prior boundary so same-day siblings are
+                # counted as prior history and the current episode is excluded.
+                current_episode_id = st.session_state.get("selected_episode_id")
+
                 rec_data = recommend_personalised(
                     df_long=provider._df_long,
                     cfg=provider._cfg,
@@ -477,6 +509,7 @@ def render_personalised_guidance(provider: "DataProvider") -> None:
                     episode_date=episode_date,
                     age=form_values.get("age"),
                     sex=form_values.get("sex"),
+                    current_episode_id=current_episode_id,
                 )
                 st.session_state["man_rec_data"]    = rec_data
                 st.session_state["man_form_values"] = form_values

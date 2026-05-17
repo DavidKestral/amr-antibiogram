@@ -30,7 +30,10 @@ from typing import Dict, List, Optional, Tuple
 import logging
 import pandas as pd
 
-from backend.feature_engineering import compute_patient_features_for_prediction
+from backend.feature_engineering import (
+    _strictly_prior_mask,
+    compute_patient_features_for_prediction,
+)
 from backend.logging_utils import normalise_hospital_id
 
 logger = logging.getLogger(__name__)
@@ -281,6 +284,7 @@ def _patient_history_flags(
     df_long: pd.DataFrame,
     cfg: dict,
     patient_id: Optional[str],
+    current_episode_id: Optional[str],
     episode_date: pd.Timestamp,
     sample_type: str,
     organism: str,
@@ -309,12 +313,26 @@ def _patient_history_flags(
             "antibiotics_with_prior_class_R_1y": [],
         }
 
-    # n_prior_episodes — distinct episodes before this date
-    prior = df_long[
-        (df_long["patient_id"] == str(patient_id))
-        & (df_long["episode_date"] < episode_date)
-        & df_long["released"]
-    ]
+    # n_prior_episodes — distinct episodes before this date.
+    # When current_episode_id is provided, use the episode-identity-aware mask
+    # so same-day sibling episodes are correctly counted (and the current
+    # episode's own rows are excluded).  Falls back to legacy date-only
+    # `<` boundary only when episode_id is absent.
+    if current_episode_id is not None and "episode_id" in df_long.columns:
+        prior = df_long[
+            _strictly_prior_mask(
+                df_long,
+                patient_id=str(patient_id),
+                current_episode_id=current_episode_id,
+                current_episode_date=episode_date,
+            )
+        ]
+    else:
+        prior = df_long[
+            (df_long["patient_id"] == str(patient_id))
+            & (df_long["episode_date"] < episode_date)
+            & df_long["released"]
+        ]
     n_prior_episodes = int(prior["episode_id"].nunique()) if not prior.empty else 0
 
     # --------------------------------------------------
@@ -350,6 +368,7 @@ def _patient_history_flags(
                 df_long=df_long,
                 cfg=cfg,
                 hospital=hospital,
+                current_episode_id=current_episode_id,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("compute_patient_features failed for %s: %s", abx_lower, exc)
@@ -401,6 +420,7 @@ def recommend_personalised(
     episode_date: pd.Timestamp,
     age: Optional[float] = None,
     sex: Optional[str] = None,
+    current_episode_id: Optional[str] = None,
 ) -> dict:
     """
     Two-layer non-ML recommendation engine.
@@ -524,6 +544,7 @@ def recommend_personalised(
         df_long=df_long,
         cfg=cfg,
         patient_id=patient_id,
+        current_episode_id=current_episode_id,
         episode_date=episode_date,
         sample_type=sample_type,
         organism=organism,

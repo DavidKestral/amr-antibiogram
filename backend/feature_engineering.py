@@ -44,6 +44,41 @@ import pandas as pd
 
 from backend.logging_utils import normalise_hospital_id
 
+
+# ---------------------------------------------------------------------------
+# Shared "strictly prior" mask — single source of truth for the boundary that
+# defines "this patient's prior microbiology" across all consumers.
+#
+# Rule:
+#   same patient AND different episode_id AND episode_date <= current AND released.
+#
+# Why episode_id and not date alone:
+#   - Same-day sibling episodes (different episode_id, same episode_date) MUST
+#     be counted as prior history — a date-only `<` rule wrongly excludes them.
+#   - The current episode's own rows MUST be excluded — a date-only `<=` rule
+#     wrongly includes them.  The episode_id `!=` clause is the load-bearing
+#     guard; the `<=` on date keeps temporal consistency.
+#
+# Callers without episode_id (legacy / ML training paths) should fall back to
+# the old `episode_date < reference_date` rule; that's a deliberate
+# backward-compat path, not the canonical boundary.
+# ---------------------------------------------------------------------------
+
+def _strictly_prior_mask(
+    df: pd.DataFrame,
+    *,
+    patient_id: str,
+    current_episode_id: str,
+    current_episode_date: pd.Timestamp,
+) -> pd.Series:
+    """Boolean mask: same patient, NOT current episode, on or before current date, released."""
+    return (
+        (df["patient_id"].astype(str) == str(patient_id))
+        & (df["episode_id"].astype(str) != str(current_episode_id))
+        & (df["episode_date"] <= pd.Timestamp(current_episode_date))
+        & (df["released"])
+    )
+
 logger = logging.getLogger(__name__)
 
 
@@ -530,6 +565,7 @@ def compute_patient_features_for_prediction(
     df_long: pd.DataFrame,
     cfg: Dict,
     hospital: str = "UNKNOWN",
+    current_episode_id: Optional[str] = None,
 ) -> pd.Series:
     """
     Compute features for a SINGLE (patient, current_episode, antibiotic) at
@@ -548,12 +584,27 @@ def compute_patient_features_for_prediction(
     dc_map["antibiotic_lower"] = dc_map["antibiotic"].str.strip().str.lower()
     abx_to_class = dict(zip(dc_map["antibiotic_lower"], dc_map["drug_class"]))
 
-    # Strictly prior released results for this patient
-    prior = df_long[
-        (df_long["patient_id"] == patient_id) &
-        (df_long["episode_date"] < episode_date) &
-        (df_long["released"])
-    ].copy()
+    # Strictly prior released results for this patient.
+    # If current_episode_id is provided (active personalised path), use the
+    # episode-identity-aware mask so same-day sibling episodes are correctly
+    # counted as prior history and the current episode's own rows are excluded.
+    # If absent (legacy ML training/inference callers), fall back to the
+    # historical date-only `<` boundary for backward compatibility.
+    if current_episode_id is not None and "episode_id" in df_long.columns:
+        prior = df_long[
+            _strictly_prior_mask(
+                df_long,
+                patient_id=patient_id,
+                current_episode_id=current_episode_id,
+                current_episode_date=episode_date,
+            )
+        ].copy()
+    else:
+        prior = df_long[
+            (df_long["patient_id"] == patient_id) &
+            (df_long["episode_date"] < episode_date) &
+            (df_long["released"])
+        ].copy()
 
     prior["delta_days"] = (episode_date - prior["episode_date"]).dt.days
     p90 = prior[prior["delta_days"] <= short_days]
@@ -577,13 +628,20 @@ def compute_patient_features_for_prediction(
         ).any()
     )
 
-    # Prior class R
+    # Prior class R — organism-stratified (matches the convention used by
+    # prior_R_90d / prior_R_1y above).  A cross-organism class-level R has
+    # weak predictive value for the CURRENT organism's susceptibility, so the
+    # flag fires only when the prior R is on the SAME organism.
     target_class = abx_to_class.get(antibiotic_lower)
     if target_class:
         p1y_class = p1y.copy()
         p1y_class["hist_class"] = p1y_class["antibiotic_lower"].map(abx_to_class)
         prior_class_R_1y = int(
-            ((p1y_class["hist_class"] == target_class) & (p1y_class["result_clean"] == "R")).any()
+            (
+                (p1y_class["hist_class"] == target_class) &
+                (p1y_class["result_clean"] == "R") &
+                (p1y_class["organism"] == organism)
+            ).any()
         )
     else:
         prior_class_R_1y = 0
